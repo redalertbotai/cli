@@ -1,2 +1,151 @@
-# cli
-Local AI-powered AppSec code security scanner CLI with AST call-graph slicing, zero code retention, and BYOK support.
+# redalert — Red Alert Bot CLI
+
+`redalert` is the official cross-platform command-line client for
+[Red Alert Bot](https://redalertbot.ai). It runs locally as a stateless client:
+it walks a workspace, detects the stacks and dependency manifests in use, and
+prepares code slices for analysis. Source code is never written to disk by the
+client and never logged.
+
+Status: the offline inventory (`scan --dry-run`) and credential management
+(`auth`) are implemented. Submitting analyses to the API (`scan` without
+`--dry-run`) validates configuration and then stops; submission is delivered in
+a later release.
+
+## Requirements
+
+- Go 1.23 or newer.
+- `git` on `PATH` is optional; it is only needed for `--diff` and `--staged`.
+
+## Build
+
+```sh
+go build -o bin/redalert ./cmd/redalert
+```
+
+Build with version metadata (see [Version](#version)):
+
+```sh
+go build -ldflags "-X github.com/redalertbotai/red-alert-bot-cli/internal/cli.Version=1.0.0 \
+  -X github.com/redalertbotai/red-alert-bot-cli/internal/cli.Commit=$(git rev-parse --short HEAD) \
+  -X github.com/redalertbotai/red-alert-bot-cli/internal/cli.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  -o bin/redalert ./cmd/redalert
+```
+
+## Test, vet and lint
+
+The test suite is fully offline: HTTP behaviour is exercised with
+`net/http/httptest` and fixtures under `testdata/`. Git-dependent tests skip
+when `git` is not installed.
+
+```sh
+go test -race ./...
+go vet ./...
+golangci-lint run
+```
+
+The same checks run in `.github/workflows/ci.yml` (build, test, vet and lint),
+without secrets and without any network call to the Red Alert Bot API or to LLM
+providers.
+
+## Usage
+
+```sh
+./bin/redalert --help
+./bin/redalert version
+./bin/redalert scan --help
+```
+
+Global flags: `--verbose` (debug logs on stderr) and `--quiet` (warnings and
+errors only). If both are set, `--verbose` takes precedence.
+
+### Authentication
+
+| Command | Purpose |
+|---------|---------|
+| `redalert auth login [--api-key <key>] [--api-url <url>]` | Store the API key in `~/.redalert/config.yaml` (mode `0600`). Without `--api-key`, a hidden terminal prompt asks for it. |
+| `redalert auth logout` | Remove the stored API key from the config file. |
+| `redalert auth status` | Show whether a key is configured and its source: flag, env, file or none. |
+
+No `auth` subcommand contacts the network. The config directory can be moved
+with `REDALERT_HOME`. The `REDALERT_API_KEY` environment variable takes
+precedence over the stored key; prefer it or the hidden prompt over
+`--api-key` so the key does not end up in shell history.
+
+### `scan`
+
+```sh
+./bin/redalert scan --path . --dry-run
+./bin/redalert scan --diff origin/main --dry-run
+./bin/redalert scan --staged --dry-run --out inventory.txt
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--path` | `.` | Workspace directory to scan. |
+| `--diff <base-ref>` | — | Scan only files changed between `<base-ref>` and HEAD. Mutually exclusive with `--staged`. |
+| `--staged` | `false` | Scan only files staged in the git index. Mutually exclusive with `--diff`. |
+| `--fail-on` | `high` | Lowest severity that makes the command fail: `critical`, `high`, `medium`, `low` or `none`. |
+| `--format` | `terminal` | Report format: `terminal`, `markdown`, `json` or `sarif`. With `--dry-run` only `terminal` is rendered. |
+| `--out <file>` | — | Write the dry-run report to a file instead of stdout. A newly created file uses mode `0600`; an existing file keeps its permissions. |
+| `--api-url` | unset | API base URL. HTTPS is required; plain HTTP is accepted only for `localhost` and `127.0.0.1`. |
+| `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch. Must be positive. |
+| `--llm-base-url` | — | BYOK: base URL of your own LLM endpoint. |
+| `--llm-api-key` | — | BYOK: API key for your LLM endpoint. Kept in memory for the invocation; never persisted or logged. |
+| `--llm-model` | — | BYOK: model name for your LLM endpoint. |
+| `--dry-run` | `false` | Print the offline inventory (scope, stacks, file and manifest paths with sizes, skipped entries by reason). Makes no network request. |
+
+BYOK flags are all-or-none: `--llm-base-url`, `--llm-api-key` and `--llm-model`
+must be provided together, otherwise the command fails before any work starts.
+
+Dry runs never print file contents.
+
+### Version
+
+```sh
+./bin/redalert version
+# redalert dev (commit none, built unknown)
+```
+
+The version, commit SHA and build date are set at link time with `-ldflags "-X"`
+on these variables in `internal/cli`:
+
+- `github.com/redalertbotai/red-alert-bot-cli/internal/cli.Version`
+- `github.com/redalertbotai/red-alert-bot-cli/internal/cli.Commit`
+- `github.com/redalertbotai/red-alert-bot-cli/internal/cli.Date`
+
+Unreleased builds default to `dev`, `none` and `unknown`.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success. |
+| `1` | Error: invalid usage or flags, configuration or I/O failure, or runtime error. |
+| `2` | Findings meet or exceed the `--fail-on` severity. |
+
+## Environment variables
+
+| Variable | Purpose |
+|----------|---------|
+| `REDALERT_API_KEY` | API key; overrides the key stored by `auth login`. |
+| `REDALERT_HOME` | Alternative configuration directory (default `~/.redalert`). |
+
+## Known limitations
+
+- **Ignore rules are partial.** The walker honours `.gitignore` and
+  `.redalertignore` files and a built-in sensitive-file blocklist, but it is not
+  a full reimplementation of git's ignore semantics. Review the `--dry-run`
+  inventory before relying on the scope of a scan, and add a `.redalertignore`
+  entry for any path that must never be included.
+- **Sensitive-file blocklist is unconditional.** `.env`, `.env.*`, `*.pem`,
+  `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*` and `*.credentials` are
+  always skipped, and this cannot be disabled by ignore files.
+- **Submission is not available yet.** `scan` without `--dry-run` only validates
+  configuration.
+
+## Security
+
+- Credentials and source snippets are never written to logs, including under
+  `--verbose`.
+- The config file is written with `0600` permissions inside a `0700` directory.
+- The BYOK key is never written to disk.

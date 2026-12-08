@@ -8,6 +8,9 @@
 *.so
 *.dylib
 
+# Local build output (go build -o bin/redalert)
+/bin/
+
 # Test binary, built with `go test -c`
 *.test
 
@@ -32,3 +35,6 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+redalert
+redalert.exe
