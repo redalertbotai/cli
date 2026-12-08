@@ -1,0 +1,90 @@
+package domain
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func TestRawAnalysisResultZeroValueIsEmpty(t *testing.T) {
+	var r RawAnalysisResult
+	if len(r.Findings) != 0 || len(r.Dependencies) != 0 || len(r.Errors) != 0 {
+		t.Fatalf("zero RawAnalysisResult should have no findings, dependencies or errors: %+v", r)
+	}
+	if r.Coverage.TotalBatches != 0 || r.Coverage.CompletedBatches != 0 || len(r.Coverage.Skipped) != 0 {
+		t.Fatalf("zero Coverage should be empty: %+v", r.Coverage)
+	}
+}
+
+func TestBatchResultCarriesFindingsAndDependencies(t *testing.T) {
+	br := BatchResult{
+		BatchIndex:   2,
+		AnalysisUUID: "uuid-2",
+		Status:       "COMPLETED",
+		Duration:     1200 * time.Millisecond,
+		Findings: []Finding{{
+			Fingerprint: "fp-1",
+			Severity:    SeverityHigh,
+			File:        "src/A.java",
+			StartLine:   10,
+			EndLine:     12,
+		}},
+		Dependencies: []DependencyVulnerability{{
+			Manifest:    "pom.xml",
+			PackageName: "log4j",
+			CveID:       "CVE-2021-44228",
+			Severity:    SeverityCritical,
+		}},
+	}
+	if br.Findings[0].Severity.String() != "HIGH" {
+		t.Fatalf("finding severity = %s, want HIGH", br.Findings[0].Severity)
+	}
+	if br.Dependencies[0].Severity != SeverityCritical {
+		t.Fatalf("dependency severity = %v, want critical", br.Dependencies[0].Severity)
+	}
+	if br.Duration != 1200*time.Millisecond {
+		t.Fatalf("duration = %v", br.Duration)
+	}
+}
+
+func TestSubmissionAckAndAuthStatusFields(t *testing.T) {
+	ack := SubmissionAck{AnalysisUUID: "u", Status: "QUEUED", StatusURL: "/v1/cli/analyses/u", Replayed: true, PollAfter: 2 * time.Second}
+	if ack.PollAfter != 2*time.Second || !ack.Replayed {
+		t.Fatalf("unexpected ack: %+v", ack)
+	}
+	st := AuthStatus{Valid: true, TenantSlug: "acme", Plan: "pro", QuotaRemaining: 42, MaxPayloadChars: 500000}
+	if st.QuotaRemaining != 42 || st.MaxPayloadChars != 500000 {
+		t.Fatalf("unexpected auth status: %+v", st)
+	}
+}
+
+// fakeGit satisfies GitClient so the interface contract is checked at compile time.
+type fakeGit struct{}
+
+func (fakeGit) ChangedFiles(context.Context, string, GitOpts) ([]string, error) { return nil, nil }
+func (fakeGit) CurrentBranch(context.Context, string) string                    { return "" }
+func (fakeGit) HeadSHA(context.Context, string) string                          { return "" }
+
+var _ GitClient = fakeGit{}
+
+// fakeSleeper satisfies Sleeper and honours cancellation.
+type fakeSleeper struct{}
+
+func (fakeSleeper) Sleep(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
+var _ Sleeper = fakeSleeper{}
+
+func TestSleeperReturnsContextErrorWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := (fakeSleeper{}).Sleep(ctx, time.Second); err != context.Canceled {
+		t.Fatalf("Sleep on cancelled ctx = %v, want context.Canceled", err)
+	}
+}
+
+func TestGitClientBestEffortMetadataReturnsEmptyStrings(t *testing.T) {
+	var g GitClient = fakeGit{}
+	if g.CurrentBranch(context.Background(), t.TempDir()) != "" || g.HeadSHA(context.Background(), t.TempDir()) != "" {
+		t.Fatal("best-effort metadata should be empty for a non-repository fake")
+	}
+}

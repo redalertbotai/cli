@@ -15,7 +15,7 @@ import (
 	"github.com/smacker/go-tree-sitter/typescript/tsx"
 	"github.com/smacker/go-tree-sitter/typescript/typescript"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // Language identifiers used internally and in FileMetadata-adjacent logic.

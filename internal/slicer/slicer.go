@@ -22,10 +22,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/slicer/ast"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/slicer/graph"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/slicer/packer"
+	"github.com/redalertbotai/cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/slicer/ast"
+	"github.com/redalertbotai/cli/internal/slicer/graph"
+	"github.com/redalertbotai/cli/internal/slicer/packer"
 )
 
 // PackOptions configures a slicing run.

@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // ErrGitNotFound is returned when the git binary cannot be resolved in PATH.
@@ -95,6 +95,38 @@ func (g *GitCLI) ChangedFiles(ctx context.Context, root string, opts domain.GitO
 	}
 
 	return parseNulSeparated(out), nil
+}
+
+// CurrentBranch returns the abbreviated name of the checked-out branch for the
+// repository that contains root, as `git -C root rev-parse --abbrev-ref HEAD`.
+// It is best-effort: any failure (git missing, root not a repository, detached
+// or unborn HEAD, cancelled context) yields an empty string and no error.
+func (g *GitCLI) CurrentBranch(ctx context.Context, root string) string {
+	return g.revParse(ctx, root, "--abbrev-ref", "HEAD")
+}
+
+// HeadSHA returns the full commit id of HEAD for the repository that contains
+// root, as `git -C root rev-parse HEAD`. It is best-effort: any failure yields
+// an empty string and no error.
+func (g *GitCLI) HeadSHA(ctx context.Context, root string) string {
+	return g.revParse(ctx, root, "HEAD")
+}
+
+// revParse runs `git rev-parse <args>` and returns the trimmed single-line
+// result, or "" on any failure. It never reports errors to the caller.
+func (g *GitCLI) revParse(ctx context.Context, root string, args ...string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	bin, err := g.lookPath(gitBinary)
+	if err != nil {
+		return ""
+	}
+	out, err := g.run(ctx, bin, root, append([]string{"rev-parse"}, args...)...)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // checkWorkTree verifies with `git rev-parse --is-inside-work-tree` that root

@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/scanner"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/testutil"
+	"github.com/redalertbotai/cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/scanner"
+	"github.com/redalertbotai/cli/internal/testutil"
 )
 
 func scanFixture(t *testing.T, name string) (domain.ScanResult, string) {

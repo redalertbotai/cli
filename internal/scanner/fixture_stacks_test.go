@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/testutil"
+	"github.com/redalertbotai/cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/testutil"
 )
 
 // TestFixtureLayerChainsDiscovered guards that the Phase 02 fixtures still

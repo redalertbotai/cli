@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/slicer/graph"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/slicer/packer"
+	"github.com/redalertbotai/cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/slicer/graph"
+	"github.com/redalertbotai/cli/internal/slicer/packer"
 )
 
 const overhead = 128

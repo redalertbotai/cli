@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // ignoreFiles are the root-level ignore files read before the walk.

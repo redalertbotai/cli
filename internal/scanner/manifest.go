@@ -1,6 +1,6 @@
 package scanner
 
-import "github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+import "github.com/redalertbotai/cli/internal/domain"
 
 // newManifestFile builds a manifest entry from a path, its ecosystem and the
 // content already read by the walker. The content is kept in memory only for

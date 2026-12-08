@@ -12,8 +12,8 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/slicer/graph"
+	"github.com/redalertbotai/cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/slicer/graph"
 )
 
 // DefaultMaxPayloadChars is used when Options.MaxPayloadChars is <= 0.

@@ -4,14 +4,19 @@ package main
 import (
 	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/cli"
+	"github.com/redalertbotai/cli/internal/cli"
 )
 
-// main runs the command tree and exits with its code. Execute has already
-// printed any error to stderr after redaction, so the error is not reprinted.
+// main runs the command tree and exits with its code. Interrupt and termination
+// signals cancel the context, so in-flight submissions and polls stop promptly.
+// Execute has already printed any error to stderr after redaction, so the error
+// is not reprinted.
 func main() {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code, _ := cli.Execute(ctx, os.Args[1:])
+	stop()
 	os.Exit(code)
 }

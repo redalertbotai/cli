@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // Options carries repository-level resolution inputs.

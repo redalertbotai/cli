@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/config"
+	"github.com/redalertbotai/cli/internal/config"
 )
 
 // canonicalPartialOverride is the user-facing message for a partial BYOK
