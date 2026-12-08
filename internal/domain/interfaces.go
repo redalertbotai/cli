@@ -31,11 +31,22 @@ type GitOpts struct {
 
 // GitClient lists files changed according to git. Returned paths are relative
 // to the repository root and use forward slashes.
+//
+// CurrentBranch and HeadSHA are best-effort metadata: they return an empty
+// string when root is not a git repository or git fails, and never report an error.
 type GitClient interface {
 	ChangedFiles(ctx context.Context, root string, opts GitOpts) ([]string, error)
+	CurrentBranch(ctx context.Context, root string) string
+	HeadSHA(ctx context.Context, root string) string
 }
 
 // Clock provides the current time, so tests can control time.
 type Clock interface {
 	Now() time.Time
+}
+
+// Sleeper pauses execution for d, so tests can advance time without waiting.
+// It returns the context error when ctx is cancelled before d elapses.
+type Sleeper interface {
+	Sleep(ctx context.Context, d time.Duration) error
 }

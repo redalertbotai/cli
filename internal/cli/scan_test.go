@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/config"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/config"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // sourceMarker is file content that must never appear in dry-run output.
@@ -192,15 +192,6 @@ func TestScanCompleteBYOKDoesNotLeakKeyOrPersist(t *testing.T) {
 	}
 }
 
-func TestScanWithoutDryRunIsUnavailable(t *testing.T) {
-	root := newScanWorkspace(t)
-
-	run := execScan(t, "--path", root)
-	if run.err == nil || run.err != ErrSubmissionUnavailable {
-		t.Fatalf("error = %v, want ErrSubmissionUnavailable", run.err)
-	}
-}
-
 func TestScanDiffAndStagedAreMutuallyExclusive(t *testing.T) {
 	root := newScanWorkspace(t)
 
@@ -314,19 +305,5 @@ func TestRenderDryRunListsBatchesWithoutSourceContent(t *testing.T) {
 	}
 	if strings.Index(out, "internal/a.go") > strings.Index(out, "internal/c.go") {
 		t.Fatalf("batch files not sorted by path:\n%s", out)
-	}
-}
-
-func TestScanWithoutDryRunReportsPhase03(t *testing.T) {
-	root := newScanWorkspace(t)
-	run := execScan(t, "--path", root)
-	if run.err == nil {
-		t.Fatal("expected submission to be unavailable")
-	}
-	if !strings.Contains(run.err.Error(), "Phase 03") {
-		t.Fatalf("error should reference Phase 03: %v", run.err)
-	}
-	if strings.Contains(run.err.Error(), "Phase 02") {
-		t.Fatalf("error still references Phase 02: %v", run.err)
 	}
 }

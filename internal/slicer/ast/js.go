@@ -5,7 +5,7 @@ import (
 
 	sitter "github.com/smacker/go-tree-sitter"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // extractJS collects ES module and CommonJS import specifiers, exported

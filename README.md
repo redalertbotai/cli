@@ -7,10 +7,10 @@ prepares code slices for analysis. Source code is never written to disk by the
 client and never logged.
 
 Status: the offline inventory (`scan --dry-run`), the offline code slicing that
-groups files into analysis batches, and credential management (`auth`) are
-implemented. Submitting analyses to the API (`scan` without `--dry-run`)
-validates configuration and then stops; submission is delivered in a later
-release.
+groups files into analysis batches, credential management (`auth`), and the
+online scan flow — auth-status handshake, batch submission with a bounded worker
+pool, polling to a terminal state, progress on stderr, the `>5`-batch `--yes`
+guard, and the consolidated summary with the `--fail-on` gate — are implemented.
 
 ## Requirements
 
@@ -29,9 +29,9 @@ CGO_ENABLED=1 go build -o bin/redalert ./cmd/redalert
 Build with version metadata (see [Version](#version)):
 
 ```sh
-go build -ldflags "-X github.com/redalertbotai/red-alert-bot-cli/internal/cli.Version=1.0.0 \
-  -X github.com/redalertbotai/red-alert-bot-cli/internal/cli.Commit=$(git rev-parse --short HEAD) \
-  -X github.com/redalertbotai/red-alert-bot-cli/internal/cli.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+go build -ldflags "-X github.com/redalertbotai/cli/internal/cli.Version=1.0.0 \
+  -X github.com/redalertbotai/cli/internal/cli.Commit=$(git rev-parse --short HEAD) \
+  -X github.com/redalertbotai/cli/internal/cli.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   -o bin/redalert ./cmd/redalert
 ```
 
@@ -81,6 +81,8 @@ precedence over the stored key; prefer it or the hidden prompt over
 ./bin/redalert scan --path . --dry-run
 ./bin/redalert scan --diff origin/main --dry-run
 ./bin/redalert scan --staged --dry-run --out inventory.txt
+./bin/redalert scan --fail-on high --concurrency 5 --yes
+./bin/redalert scan --format json --fail-on high --yes > report.json
 ```
 
 | Flag | Default | Description |
@@ -88,11 +90,14 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--path` | `.` | Workspace directory to scan. |
 | `--diff <base-ref>` | — | Scan only files changed between `<base-ref>` and HEAD. Mutually exclusive with `--staged`. |
 | `--staged` | `false` | Scan only files staged in the git index. Mutually exclusive with `--diff`. |
-| `--fail-on` | `high` | Lowest severity that makes the command fail: `critical`, `high`, `medium`, `low` or `none`. |
-| `--format` | `terminal` | Report format: `terminal`, `markdown`, `json` or `sarif`. With `--dry-run` only `terminal` is rendered. |
-| `--out <file>` | — | Write the dry-run report to a file instead of stdout. A newly created file uses mode `0600`; an existing file keeps its permissions. |
+| `--fail-on` | `high` | Lowest severity that makes the command fail: `critical`, `high`, `medium`, `low` or `none`. Exit code `2` when findings meet or exceed it. |
+| `--format` | `terminal` | Report format. Online scans render `terminal` or `json`; `markdown` and `sarif` are not available yet. With `--dry-run` only `terminal` is rendered. |
+| `--out <file>` | — | Write the dry-run report to a file instead of stdout. A newly created file uses mode `0600`; an existing file keeps its permissions. Dry-run only. |
 | `--api-url` | unset | API base URL. HTTPS is required; plain HTTP is accepted only for `localhost` and `127.0.0.1`. |
-| `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch, counting file contents, manifests and a fixed per-item JSON overhead. Files that exceed the budget on their own are skipped with reason `batch_budget_exceeded`. Must be positive. |
+| `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch, counting file contents, manifests and a fixed per-item JSON overhead. The effective budget is the smaller of this value and the server-reported ceiling. Files that exceed the budget on their own are skipped with reason `batch_budget_exceeded`. Must be positive. |
+| `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`. |
+| `--poll-timeout` | `305s` | Maximum time to wait for each batch analysis to reach a terminal state. Must be positive. |
+| `--yes`, `-y` | `false` | Submit without the confirmation prompt. Without it, a plan with more than 5 batches requires an interactive terminal and an explicit confirmation; a non-interactive run fails before submitting anything. |
 | `--llm-base-url` | — | BYOK: base URL of your own LLM endpoint. |
 | `--llm-api-key` | — | BYOK: API key for your LLM endpoint. Kept in memory for the invocation; never persisted or logged. |
 | `--llm-model` | — | BYOK: model name for your LLM endpoint. |
@@ -147,9 +152,9 @@ computed and printed.
 The version, commit SHA and build date are set at link time with `-ldflags "-X"`
 on these variables in `internal/cli`:
 
-- `github.com/redalertbotai/red-alert-bot-cli/internal/cli.Version`
-- `github.com/redalertbotai/red-alert-bot-cli/internal/cli.Commit`
-- `github.com/redalertbotai/red-alert-bot-cli/internal/cli.Date`
+- `github.com/redalertbotai/cli/internal/cli.Version`
+- `github.com/redalertbotai/cli/internal/cli.Commit`
+- `github.com/redalertbotai/cli/internal/cli.Date`
 
 Unreleased builds default to `dev`, `none` and `unknown`.
 
@@ -178,8 +183,8 @@ Unreleased builds default to `dev`, `none` and `unknown`.
 - **Sensitive-file blocklist is unconditional.** `.env`, `.env.*`, `*.pem`,
   `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*` and `*.credentials` are
   always skipped, and this cannot be disabled by ignore files.
-- **Submission is not available yet.** `scan` without `--dry-run` only validates
-  configuration.
+- **Online report formats are partial.** `scan` renders `terminal` and `json`
+  online; `markdown` and `sarif` are not available yet and are rejected early.
 
 ## Security
 

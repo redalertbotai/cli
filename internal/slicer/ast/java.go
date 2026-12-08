@@ -3,7 +3,7 @@ package ast
 import (
 	sitter "github.com/smacker/go-tree-sitter"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // extractJava collects import declarations, public types and methods, and

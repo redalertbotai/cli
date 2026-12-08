@@ -13,8 +13,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/config"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/config"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 const testKey = "rab-test-secret-7f3a"
@@ -195,7 +195,7 @@ func TestStatusEnvOverridesFileKey(t *testing.T) {
 	}
 
 	// Without the env var the file is the source.
-	fileRun := runAuth(t, env, "", "status")
+	fileRun := runAuth(t, env, "", "status", "--offline")
 	if fileRun.err != nil {
 		t.Fatalf("status (file): %v", fileRun.err)
 	}
@@ -206,7 +206,7 @@ func TestStatusEnvOverridesFileKey(t *testing.T) {
 
 	// The env var takes precedence over the file.
 	env[config.APIKeyEnvVar] = "env-override-key"
-	envRun := runAuth(t, env, "", "status")
+	envRun := runAuth(t, env, "", "status", "--offline")
 	if envRun.err != nil {
 		t.Fatalf("status (env): %v", envRun.err)
 	}

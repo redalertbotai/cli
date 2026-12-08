@@ -7,7 +7,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 func stackSet(stacks []domain.Stack) map[domain.Stack]bool {

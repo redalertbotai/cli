@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 func TestLogLevel(t *testing.T) {

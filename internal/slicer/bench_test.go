@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // Performance benchmark for the slicer pipeline (AST extraction, import graph

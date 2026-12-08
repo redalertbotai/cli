@@ -7,8 +7,8 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/testutil"
+	"github.com/redalertbotai/cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/testutil"
 )
 
 func skipMap(skipped []domain.SkippedFile) map[string]string {

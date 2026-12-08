@@ -4,13 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/config"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/client"
+	"github.com/redalertbotai/cli/internal/config"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 const (
@@ -28,6 +30,12 @@ type authDeps struct {
 	readSecret func(w io.Writer) (string, error)
 	// redactor masks secrets in error messages produced by the subcommands.
 	redactor *domain.Redactor
+	// newClient builds the API client used by online checks such as
+	// `auth status`. The URL is already parsed; the factory is the only place
+	// that performs network-capable construction, so tests inject a factory
+	// that points at httptest servers. A nil factory keeps online checks
+	// disabled and the subcommands behave offline; production always sets it.
+	newClient func(baseURL *url.URL, apiKey, userAgent string, opts client.Options) *client.Client
 }
 
 // defaultAuthDeps wires the production dependencies.
@@ -36,6 +44,7 @@ func defaultAuthDeps(redactor *domain.Redactor) authDeps {
 		getenv:     os.Getenv,
 		readSecret: readSecretFromTerminal,
 		redactor:   redactor,
+		newClient:  client.New,
 	}
 }
 

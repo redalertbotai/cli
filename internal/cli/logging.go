@@ -6,7 +6,7 @@ import (
 	"io"
 	"log/slog"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // loggerKey is the context key under which the command logger is stored.

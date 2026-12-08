@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // tsExtensions are tried in order when resolving an extensionless JS/TS specifier.

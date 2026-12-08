@@ -7,8 +7,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/config"
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/config"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 func newAuthLoginCommand(deps authDeps) *cobra.Command {

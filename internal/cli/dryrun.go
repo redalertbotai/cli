@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // renderDryRun writes the offline batch plan of a scan to w. Only paths, roles,
