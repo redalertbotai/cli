@@ -10,7 +10,8 @@ Status: the offline inventory (`scan --dry-run`), the offline code slicing that
 groups files into analysis batches, credential management (`auth`), and the
 online scan flow — auth-status handshake, batch submission with a bounded worker
 pool, polling to a terminal state, progress on stderr, the `>5`-batch `--yes`
-guard, and the consolidated summary with the `--fail-on` gate — are implemented.
+guard, and the consolidated report with the `--fail-on` gate — in `terminal`,
+`markdown`, `json` and `sarif` formats — are implemented.
 
 ## Requirements
 
@@ -91,8 +92,9 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--diff <base-ref>` | — | Scan only files changed between `<base-ref>` and HEAD. Mutually exclusive with `--staged`. |
 | `--staged` | `false` | Scan only files staged in the git index. Mutually exclusive with `--diff`. |
 | `--fail-on` | `high` | Lowest severity that makes the command fail: `critical`, `high`, `medium`, `low` or `none`. Exit code `2` when findings meet or exceed it. |
-| `--format` | `terminal` | Report format. Online scans render `terminal` or `json`; `markdown` and `sarif` are not available yet. With `--dry-run` only `terminal` is rendered. |
-| `--out <file>` | — | Write the dry-run report to a file instead of stdout. A newly created file uses mode `0600`; an existing file keeps its permissions. Dry-run only. |
+| `--format` | `terminal` | Report format: `terminal`, `markdown`, `json` or `sarif`. With `--dry-run` only `terminal` is rendered. See [Report formats](#report-formats). |
+| `--out <file>` | — | Write the report to a file instead of stdout. The file is created with mode `0600` (owner read/write only) and its parent directories are created when missing; a confirmation line `Report saved to <file>` goes to stderr and stdout stays empty. Works for dry-run and online scans. |
+| `--no-color` | `false` | Disable ANSI colors in terminal reports. The `NO_COLOR` environment variable has the same effect. Colors are also off when stdout is not a terminal and whenever `--out` is set. |
 | `--api-url` | unset | API base URL. HTTPS is required; plain HTTP is accepted only for `localhost` and `127.0.0.1`. |
 | `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch, counting file contents, manifests and a fixed per-item JSON overhead. The effective budget is the smaller of this value and the server-reported ceiling. Files that exceed the budget on their own are skipped with reason `batch_budget_exceeded`. Must be positive. |
 | `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`. |
@@ -107,6 +109,23 @@ BYOK flags are all-or-none: `--llm-base-url`, `--llm-api-key` and `--llm-model`
 must be provided together, otherwise the command fails before any work starts.
 
 Dry runs never print file contents.
+
+#### Report formats
+
+Online scans produce one consolidated report that merges code findings and
+software composition analysis (SCA) dependency vulnerabilities, deduplicated by
+fingerprint, with a coverage summary (files and manifests scanned, batches
+executed and completed, skipped entries). The report is the same for every
+format:
+
+- `terminal` (default): human-readable summary; ANSI colors only on a TTY.
+- `markdown`: Markdown report with the same sections and coverage summary.
+- `json`: versioned machine-readable report (`schemaVersion` `1.0`); empty
+  collections are `[]`, never `null`.
+- `sarif`: SARIF v2.1.0 log for code-scanning tools.
+
+The `--fail-on` gate is applied after the report is written, so an `--out` file
+is available even when the command exits with code `2`.
 
 ### Code slicing and batches
 
@@ -183,8 +202,6 @@ Unreleased builds default to `dev`, `none` and `unknown`.
 - **Sensitive-file blocklist is unconditional.** `.env`, `.env.*`, `*.pem`,
   `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*` and `*.credentials` are
   always skipped, and this cannot be disabled by ignore files.
-- **Online report formats are partial.** `scan` renders `terminal` and `json`
-  online; `markdown` and `sarif` are not available yet and are rejected early.
 
 ## Security
 

@@ -34,7 +34,8 @@ const (
 // the start of this call on the injected Clock.
 //
 // Terminal outcomes:
-//   - COMPLETED returns the BatchResult, with Findings converted from items.
+//   - COMPLETED returns the BatchResult, with Findings converted from items and
+//     Dependencies converted from dependencies (an absent list yields []).
 //   - FAILED returns a *domain.BatchFailedError, which matches domain.ErrBatchFailed.
 //   - LLM_OVERRIDE_REJECTED, as status or as HTTP 422 with that code, returns
 //     domain.ErrLLMOverrideRejected.
@@ -91,15 +92,12 @@ func (c *Client) fetchAnalysis(ctx context.Context, uuid string) (domain.BatchRe
 	}
 	switch wire.Status {
 	case statusCompleted:
-		findings, err := findingsFromWire(wire.Items)
-		if err != nil {
-			return domain.BatchResult{}, false, fmt.Errorf("analysis %s: %w", uuid, err)
-		}
 		return domain.BatchResult{
 			AnalysisUUID: uuid,
 			Status:       wire.Status,
 			Duration:     time.Duration(wire.DurationMs) * time.Millisecond,
-			Findings:     findings,
+			Findings:     findingsFromWire(wire.Items),
+			Dependencies: dependenciesFromWire(wire.Dependencies),
 		}, true, nil
 	case statusQueued, statusProcessing:
 		return domain.BatchResult{}, false, nil

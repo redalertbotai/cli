@@ -15,6 +15,9 @@ type Finding struct {
 	Description    string
 	Impact         string
 	Recommendation string
+	// Occurrences counts how many batch entries produced this fingerprint.
+	// It is set by Consolidate; zero means the finding was never consolidated.
+	Occurrences int
 }
 
 // DependencyVulnerability is one software composition analysis (SCA) finding
@@ -50,6 +53,8 @@ type BatchFailure struct {
 
 // Coverage summarizes how much of the planned workspace was analyzed.
 type Coverage struct {
+	FilesScanned     int
+	ManifestsScanned int
 	TotalBatches     int
 	CompletedBatches int
 	FailedBatches    int

@@ -138,12 +138,26 @@ type acceptedWire struct {
 // analysisWire is the JSON body of GET /v1/cli/analyses/{analysisUuid}, the
 // AnalysisResponse DTO of the backend.
 type analysisWire struct {
-	AnalysisUUID    string               `json:"analysisUuid"`
-	Status          string               `json:"status"`
-	ErrorCode       string               `json:"errorCode"`
-	ResultAvailable bool                 `json:"resultAvailable"`
-	DurationMs      int64                `json:"durationMs"`
-	Items           []analysisFindingWire `json:"items"`
+	AnalysisUUID    string                   `json:"analysisUuid"`
+	Status          string                   `json:"status"`
+	ErrorCode       string                   `json:"errorCode"`
+	ResultAvailable bool                     `json:"resultAvailable"`
+	DurationMs      int64                    `json:"durationMs"`
+	Items           []analysisFindingWire    `json:"items"`
+	Dependencies    []analysisDependencyWire `json:"dependencies"`
+}
+
+// analysisDependencyWire is one entry of AnalysisResponse.dependencies, an
+// optional software composition analysis (SCA) finding of a manifest. Unknown
+// fields are ignored by encoding/json.
+type analysisDependencyWire struct {
+	Manifest         string `json:"manifest"`
+	PackageName      string `json:"packageName"`
+	InstalledVersion string `json:"installedVersion"`
+	FixedVersion     string `json:"fixedVersion"`
+	CveID            string `json:"cveId"`
+	Severity         string `json:"severity"`
+	Summary          string `json:"summary"`
 }
 
 // analysisFindingWire is one entry of AnalysisResponse.items, the

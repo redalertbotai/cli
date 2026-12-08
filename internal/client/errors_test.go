@@ -1,8 +1,12 @@
 package client
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,10 +103,7 @@ func TestFindingsFromWire(t *testing.T) {
 		Recommendation: "use parameters",
 		Status:         "OPEN",
 	}}
-	got, err := findingsFromWire(items)
-	if err != nil {
-		t.Fatalf("findingsFromWire() error = %v", err)
-	}
+	got := findingsFromWire(items)
 	if len(got) != 1 {
 		t.Fatalf("len = %d, want 1", len(got))
 	}
@@ -116,9 +117,103 @@ func TestFindingsFromWire(t *testing.T) {
 	}
 }
 
-func TestFindingsFromWireRejectsUnknownSeverity(t *testing.T) {
-	_, err := findingsFromWire([]analysisFindingWire{{Fingerprint: "fp-2", Severity: "catastrophic"}})
-	if err == nil {
-		t.Fatal("expected error for unknown severity")
+// captureDefaultLogger routes the default slog logger into a buffer for the
+// duration of the test and restores the previous logger afterwards.
+func captureDefaultLogger(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+func TestUnknownSeverityFallsBackToNone(t *testing.T) {
+	logs := captureDefaultLogger(t)
+
+	items := []analysisFindingWire{
+		{Fingerprint: "fp-info", Severity: "INFO", RuleID: "CWE-1", Title: "t1", FilePath: "a.go", StartLine: 1},
+		{Fingerprint: "fp-unknown", Severity: "UNKNOWN", RuleID: "CWE-2", Title: "t2", FilePath: "b.go", StartLine: 2},
+		{Fingerprint: "fp-empty", Severity: "", RuleID: "CWE-3", Title: "t3", FilePath: "c.go", StartLine: 3},
 	}
+	findings := findingsFromWire(items)
+	if len(findings) != len(items) {
+		t.Fatalf("findings = %d, want %d (items must be preserved)", len(findings), len(items))
+	}
+	for i, f := range findings {
+		if f.Severity != domain.SeverityNone {
+			t.Fatalf("finding %d severity = %v, want none", i, f.Severity)
+		}
+		if f.Fingerprint != items[i].Fingerprint || f.Title != items[i].Title {
+			t.Fatalf("finding %d not preserved: %+v", i, f)
+		}
+	}
+
+	deps := dependenciesFromWire([]analysisDependencyWire{
+		{PackageName: "left-pad", Severity: "INFO"},
+	})
+	if len(deps) != 1 || deps[0].Severity != domain.SeverityNone || deps[0].PackageName != "left-pad" {
+		t.Fatalf("dependencies = %+v, want one preserved item with severity none", deps)
+	}
+
+	out := logs.String()
+	if n := strings.Count(out, "unknown severity from backend"); n != 2 {
+		t.Fatalf("warn count = %d, want one per conversion call (2)", n)
+	}
+	if !strings.Contains(out, unknownSeverityCode) {
+		t.Fatalf("log %q lacks technical code %q", out, unknownSeverityCode)
+	}
+	for _, secret := range []string{"fp-unknown", "fp-info", "UNKNOWN", "INFO", "left-pad", "b.go"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("log leaks payload value %q: %s", secret, out)
+		}
+	}
+}
+
+func TestDependenciesFromWire(t *testing.T) {
+	t.Run("absent or null yields empty non-nil slice", func(t *testing.T) {
+		for name, in := range map[string][]analysisDependencyWire{"nil": nil, "empty": {}} {
+			got := dependenciesFromWire(in)
+			if got == nil || len(got) != 0 {
+				t.Fatalf("%s: dependenciesFromWire() = %#v, want empty non-nil slice", name, got)
+			}
+		}
+	})
+
+	t.Run("maps every field", func(t *testing.T) {
+		got := dependenciesFromWire([]analysisDependencyWire{{
+			Manifest:         "go.mod",
+			PackageName:      "golang.org/x/net",
+			InstalledVersion: "v0.10.0",
+			FixedVersion:     "v0.17.0",
+			CveID:            "CVE-2023-44487",
+			Severity:         "high",
+			Summary:          "HTTP/2 rapid reset",
+		}})
+		want := domain.DependencyVulnerability{
+			Manifest:         "go.mod",
+			PackageName:      "golang.org/x/net",
+			InstalledVersion: "v0.10.0",
+			FixedVersion:     "v0.17.0",
+			CveID:            "CVE-2023-44487",
+			Severity:         domain.SeverityHigh,
+			Summary:          "HTTP/2 rapid reset",
+		}
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("dependenciesFromWire() = %+v, want [%+v]", got, want)
+		}
+	})
+
+	t.Run("decodes dependencies from analysis body and ignores extra fields", func(t *testing.T) {
+		var wire analysisWire
+		body := `{"status":"COMPLETED","extra":1,"dependencies":[{"manifest":"package.json","packageName":"lodash","cveId":"CVE-1","severity":"critical","unexpected":true}],"items":null}`
+		if err := json.Unmarshal([]byte(body), &wire); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		got := dependenciesFromWire(wire.Dependencies)
+		if len(got) != 1 || got[0].Manifest != "package.json" || got[0].PackageName != "lodash" ||
+			got[0].CveID != "CVE-1" || got[0].Severity != domain.SeverityCritical {
+			t.Fatalf("decoded dependencies = %+v", got)
+		}
+	})
 }
