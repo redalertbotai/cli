@@ -1,0 +1,1 @@
+placeholder: NOT excluded, because the /root-only.txt rule is anchored to the root.

@@ -1,0 +1,8 @@
+{
+  "name": "fixture-express",
+  "private": true,
+  "main": "src/server.js",
+  "dependencies": {
+    "express": "4.19.2"
+  }
+}

@@ -1,0 +1,19 @@
+# Fixture .redalertignore: one example for every supported pattern class.
+
+# Anchored to the scan root: excludes ./root-only.txt, not nested/root-only.txt
+/root-only.txt
+
+# Directory-only pattern
+docs-drafts/
+
+# Single-character wildcard: excludes draft1.md, not draft12.md
+draft?.md
+
+# Single-segment wildcard
+*.snapshot
+
+# Negation: re-includes keep.snapshot after *.snapshot excluded it
+!keep.snapshot
+
+# Globstar: excludes snapshots/golden/** at any depth
+**/golden/**

@@ -1,0 +1,279 @@
+package scanner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
+)
+
+// ignoreFiles are the root-level ignore files read before the walk.
+var ignoreFiles = []string{".gitignore", ".redalertignore"}
+
+// ScanOptions configures a workspace scan.
+type ScanOptions struct {
+	// Root is the workspace directory to scan.
+	Root string
+	// Scope selects which files are scanned: the whole tree (ScopeFull), the
+	// files changed against BaseRef (ScopeDiff) or the staged index files
+	// (ScopeStaged). The scopes are mutually exclusive.
+	Scope domain.ScanScope
+	// BaseRef is the git ref compared against HEAD by ScopeDiff. It is required
+	// for ScopeDiff and ignored by the other scopes.
+	BaseRef string
+	// MaxFileBytes is the largest analyzable file size. Zero selects
+	// MaxFileSizeBytes.
+	MaxFileBytes int64
+}
+
+// Scan returns the deterministic inventory of source files, dependency
+// manifests, detected stacks and skipped entries for opts.Root.
+//
+// ScopeFull walks the whole tree. ScopeDiff and ScopeStaged ask git for the
+// changed files and run them through the same filters as the full walk. Only
+// local git commands are executed; no network access is performed.
+func Scan(ctx context.Context, opts ScanOptions) (domain.ScanResult, error) {
+	switch opts.Scope {
+	case domain.ScopeFull, domain.ScopeDiff, domain.ScopeStaged:
+	default:
+		return domain.ScanResult{}, fmt.Errorf("scanner: unsupported scan scope %s", opts.Scope)
+	}
+	if opts.Scope == domain.ScopeDiff {
+		if err := validateBaseRef(opts.BaseRef); err != nil {
+			return domain.ScanResult{}, err
+		}
+	}
+	if opts.Root == "" {
+		return domain.ScanResult{}, errors.New("scanner: root directory is required")
+	}
+	info, err := os.Stat(opts.Root)
+	if err != nil {
+		return domain.ScanResult{}, fmt.Errorf("scanner: stat root %s: %w", opts.Root, err)
+	}
+	if !info.IsDir() {
+		return domain.ScanResult{}, fmt.Errorf("scanner: root %s is not a directory", opts.Root)
+	}
+	root := filepath.Clean(opts.Root)
+
+	if opts.Scope == domain.ScopeFull {
+		return Walk(ctx, os.DirFS(root), opts.MaxFileBytes)
+	}
+	return scanChanged(ctx, NewGitCLI(), root, domain.GitOpts{Scope: opts.Scope, BaseRef: opts.BaseRef}, opts.MaxFileBytes)
+}
+
+// validateBaseRef rejects empty refs and refs that git would parse as options,
+// before any process is started.
+func validateBaseRef(ref string) error {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return errors.New("scanner: diff scope requires a base ref")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("scanner: invalid base ref %q: must not start with '-'", ref)
+	}
+	return nil
+}
+
+// scanChanged inventories only the files reported by git for opts. Paths are
+// mapped from repository-relative to root-relative and skipped when they lie
+// outside root, so scanning a subdirectory of a repository works.
+func scanChanged(ctx context.Context, git domain.GitClient, root string, opts domain.GitOpts, maxFileBytes int64) (domain.ScanResult, error) {
+	if maxFileBytes <= 0 {
+		maxFileBytes = MaxFileSizeBytes
+	}
+	changed, err := git.ChangedFiles(ctx, root, opts)
+	if err != nil {
+		return domain.ScanResult{}, fmt.Errorf("scanner: list %s files: %w", opts.Scope, err)
+	}
+	prefix, err := repoPrefix(ctx, root)
+	if err != nil {
+		return domain.ScanResult{}, err
+	}
+
+	fsys := os.DirFS(root)
+	matcher, err := loadIgnoreMatcher(fsys)
+	if err != nil {
+		return domain.ScanResult{}, err
+	}
+
+	result := domain.ScanResult{Scope: opts.Scope}
+	for _, repoPath := range changed {
+		if err := ctx.Err(); err != nil {
+			return domain.ScanResult{}, err
+		}
+		rel, ok := strings.CutPrefix(repoPath, prefix)
+		if !ok || rel == "" {
+			continue
+		}
+		statRel := rel
+		err := inspectFile(fsys, statRel, matcher, maxFileBytes, &result, func() (fs.FileInfo, bool, error) {
+			// Lstat so symlinks are never followed out of root.
+			info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(statRel)))
+			if errors.Is(err, fs.ErrNotExist) {
+				// Files deleted in the diff have no content to scan.
+				return nil, false, nil
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			return info, info.Mode().IsRegular(), nil
+		})
+		if err != nil {
+			return domain.ScanResult{}, err
+		}
+	}
+	finalizeResult(&result)
+	return result, nil
+}
+
+// repoPrefix returns the directory of root relative to the repository top
+// level, with a trailing slash, or an empty string when root is the top level.
+func repoPrefix(ctx context.Context, root string) (string, error) {
+	bin, err := exec.LookPath(gitBinary)
+	if err != nil {
+		return "", fmt.Errorf("scanner: resolve prefix: %w", ErrGitNotFound)
+	}
+	cmd := exec.CommandContext(ctx, bin, "-C", root, "rev-parse", "--show-prefix")
+	cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("scanner: resolve repository prefix for %s: %w", root, err)
+	}
+	return filepath.ToSlash(strings.TrimRight(string(out), "\r\n")), nil
+}
+
+// Walk inventories fsys using the full-scope rules. It is the I/O-injectable
+// core of Scan: tests pass fstest.MapFS or a directory FS.
+//
+// Filters run in this order for every regular file: sensitive blocklist (by
+// name, before any read), ignore matcher and lockfiles, stat-based size limit,
+// binary sniffing, then manifest or source classification. Unclassified text
+// files are omitted from the result. Ignored directories are recorded once and
+// not descended into.
+func Walk(ctx context.Context, fsys fs.FS, maxFileBytes int64) (domain.ScanResult, error) {
+	if maxFileBytes <= 0 {
+		maxFileBytes = MaxFileSizeBytes
+	}
+	matcher, err := loadIgnoreMatcher(fsys)
+	if err != nil {
+		return domain.ScanResult{}, err
+	}
+
+	result := domain.ScanResult{Scope: domain.ScopeFull}
+	err = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return fmt.Errorf("scanner: walk %s: %w", p, walkErr)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if p == "." {
+			return nil
+		}
+		if d.IsDir() {
+			if matcher.Match(p, true) {
+				result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonIgnored})
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		return inspectFile(fsys, p, matcher, maxFileBytes, &result, func() (fs.FileInfo, bool, error) {
+			info, err := d.Info()
+			if err != nil {
+				return nil, false, err
+			}
+			return info, true, nil
+		})
+	})
+	if err != nil {
+		return domain.ScanResult{}, err
+	}
+
+	finalizeResult(&result)
+	return result, nil
+}
+
+// inspectFile applies the per-file filter pipeline to p and records the outcome
+// in result. stat is called only after the sensitive, ignore and lockfile
+// checks, and it reports whether the entry is a regular file; non-regular
+// entries are dropped silently. Callers pass slash-separated paths relative to
+// the fsys root.
+func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int64, result *domain.ScanResult, stat func() (fs.FileInfo, bool, error)) error {
+	if IsSensitive(p) {
+		result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonSensitive})
+		return nil
+	}
+	if matcher.Match(p, false) || IsLockfile(p) {
+		result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonIgnored})
+		return nil
+	}
+	info, regular, err := stat()
+	if err != nil {
+		return fmt.Errorf("scanner: stat %s: %w", p, err)
+	}
+	if !regular {
+		return nil
+	}
+	if info.Size() > maxFileBytes {
+		result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonOversized})
+		return nil
+	}
+	content, err := fs.ReadFile(fsys, p)
+	if err != nil {
+		return fmt.Errorf("scanner: read %s: %w", p, err)
+	}
+	if IsBinary(content) {
+		result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonBinary})
+		return nil
+	}
+	if ecosystem, ok := ManifestEcosystem(p); ok {
+		result.Manifests = append(result.Manifests, newManifestFile(p, ecosystem, info.Size(), content))
+		return nil
+	}
+	if language, ok := SourceLanguage(p); ok {
+		result.Files = append(result.Files, domain.SourceFile{
+			Path: p, Language: language, SizeBytes: info.Size(), Content: content,
+		})
+	}
+	return nil
+}
+
+// finalizeResult sorts every list by path and detects the stacks. It keeps
+// the output identical for identical inputs.
+func finalizeResult(result *domain.ScanResult) {
+	sort.Slice(result.Files, func(i, j int) bool { return result.Files[i].Path < result.Files[j].Path })
+	sort.Slice(result.Manifests, func(i, j int) bool { return result.Manifests[i].Path < result.Manifests[j].Path })
+	sort.Slice(result.Skipped, func(i, j int) bool { return result.Skipped[i].Path < result.Skipped[j].Path })
+	result.Stacks = DetectStacks(result.Files, result.Manifests)
+}
+
+// loadIgnoreMatcher builds the matcher from the root ignore files. Missing files
+// are not an error.
+func loadIgnoreMatcher(fsys fs.FS) (*IgnoreMatcher, error) {
+	var contents []string
+	for _, name := range ignoreFiles {
+		data, err := fs.ReadFile(fsys, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("scanner: read %s: %w", name, err)
+		}
+		contents = append(contents, string(data))
+	}
+	matcher, err := NewIgnoreMatcher(contents...)
+	if err != nil {
+		return nil, fmt.Errorf("scanner: parse ignore rules: %w", err)
+	}
+	return matcher, nil
+}
