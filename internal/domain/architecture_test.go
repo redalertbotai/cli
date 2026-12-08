@@ -67,3 +67,44 @@ func TestIsForbiddenMatchesRules(t *testing.T) {
 		}
 	}
 }
+
+// treeSitterPrefix is the Tree-sitter binding root (including grammar subpackages).
+const treeSitterPrefix = "github.com/smacker/go-tree-sitter"
+
+// treeSitterAllowedPkg is the only package allowed to import the Tree-sitter binding.
+const treeSitterAllowedPkg = "internal/slicer/ast"
+
+func isTreeSitterImport(importPath string) bool {
+	return importPath == treeSitterPrefix || strings.HasPrefix(importPath, treeSitterPrefix+"/")
+}
+
+// TestTreeSitterImportsConfinedToSlicerAST scans every package in the module
+// (including test packages) and fails if any package other than
+// internal/slicer/ast imports the Tree-sitter binding or its grammars.
+func TestTreeSitterImportsConfinedToSlicerAST(t *testing.T) {
+	cfg := &packages.Config{
+		Mode:  packages.NeedName | packages.NeedImports | packages.NeedFiles,
+		Dir:   "../..",
+		Tests: true,
+	}
+	pkgs, err := packages.Load(cfg, "./...")
+	if err != nil {
+		t.Fatalf("load module packages: %v", err)
+	}
+	if len(pkgs) == 0 {
+		t.Fatal("no packages loaded from module")
+	}
+	for _, pkg := range pkgs {
+		if len(pkg.Errors) > 0 {
+			t.Fatalf("package %s errors: %v", pkg.PkgPath, pkg.Errors)
+		}
+		if strings.HasSuffix(pkg.PkgPath, "/"+treeSitterAllowedPkg) {
+			continue
+		}
+		for importPath := range pkg.Imports {
+			if isTreeSitterImport(importPath) {
+				t.Errorf("package %s must not import %q (only %s may)", pkg.PkgPath, importPath, treeSitterAllowedPkg)
+			}
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"github.com/redalertbotai/red-alert-bot-cli/internal/config"
 	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
 	"github.com/redalertbotai/red-alert-bot-cli/internal/scanner"
+	"github.com/redalertbotai/red-alert-bot-cli/internal/slicer"
 )
 
 const (
@@ -40,7 +41,7 @@ var supportedFormats = []string{"terminal", "markdown", "json", "sarif"}
 
 // ErrSubmissionUnavailable is returned by `scan` without --dry-run. Submitting
 // analyses to the API is implemented in Phase 02.
-var ErrSubmissionUnavailable = errors.New("scan submission is not available yet (Phase 02); use --dry-run to inspect the local inventory")
+var ErrSubmissionUnavailable = errors.New("scan submission is not available yet (Phase 03); use --dry-run to inspect the local batch plan")
 
 // scanDeps carries the external dependencies of the scan command.
 type scanDeps struct {
@@ -105,7 +106,7 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.StringVar(&f.format, flagFormat, defaultFormat, "report format: terminal, markdown, json or sarif")
 	flags.StringVar(&f.out, flagOut, "", "write the dry-run report to this file instead of stdout")
 	flags.StringVar(&f.apiURL, flagAPIURL, "", "Red Alert Bot API base URL (HTTPS, or localhost for tests)")
-	flags.Int64Var(&f.maxPayloadChars, flagMaxPayloadChars, defaultMaxPayloadChars, "maximum serialized characters per analysis batch")
+	flags.Int64Var(&f.maxPayloadChars, flagMaxPayloadChars, defaultMaxPayloadChars, "maximum serialized characters per analysis batch, counting file contents, manifests and per-item JSON overhead; files that exceed it alone are skipped with reason batch_budget_exceeded")
 	flags.StringVar(&f.llm.BaseURL, flagLLMBaseURL, "", "BYOK LLM base URL; requires --llm-api-key and --llm-model")
 	flags.StringVar(&f.llm.APIKey, flagLLMAPIKey, "", "BYOK LLM API key, kept in memory only; requires --llm-base-url and --llm-model")
 	flags.StringVar(&f.llm.Model, flagLLMModel, "", "BYOK LLM model name; requires --llm-base-url and --llm-api-key")
@@ -146,7 +147,21 @@ func runScan(cmd *cobra.Command, deps scanDeps, f scanFlags) error {
 	if err != nil {
 		return fmt.Errorf("scan workspace: %w", err)
 	}
-	return writeDryRunReport(cmd, f.out, result)
+	logger := LoggerFrom(cmd.Context())
+	plan, err := slicer.Slice(cmd.Context(), result, slicer.PackOptions{
+		MaxPayloadChars: int(f.maxPayloadChars),
+		Root:            f.path,
+		Logger:          logger,
+	})
+	if err != nil {
+		return fmt.Errorf("slice workspace: %w", err)
+	}
+	logger.Debug("dry-run batch plan computed",
+		"batches", len(plan.Batches),
+		"skipped", len(plan.Skipped),
+		"chars", plan.TotalChars,
+	)
+	return writeDryRunReport(cmd, f.out, result, plan, f.maxPayloadChars)
 }
 
 // validate checks flag values that do not depend on the environment.
@@ -183,9 +198,9 @@ func (f scanFlags) scope() (domain.ScanScope, string) {
 
 // writeDryRunReport renders result to stdout, or to out when it is set. The
 // file is created with owner-only permissions.
-func writeDryRunReport(cmd *cobra.Command, out string, result domain.ScanResult) (err error) {
+func writeDryRunReport(cmd *cobra.Command, out string, result domain.ScanResult, plan domain.BatchPlan, maxPayloadChars int64) (err error) {
 	if out == "" {
-		return renderDryRun(cmd.OutOrStdout(), result)
+		return renderDryRun(cmd.OutOrStdout(), result, plan, maxPayloadChars)
 	}
 
 	file, err := os.OpenFile(out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -198,5 +213,5 @@ func writeDryRunReport(cmd *cobra.Command, out string, result domain.ScanResult)
 		}
 	}()
 
-	return renderDryRun(file, result)
+	return renderDryRun(file, result, plan, maxPayloadChars)
 }

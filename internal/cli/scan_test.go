@@ -101,14 +101,21 @@ func TestScanDryRunPrintsOnlyPathsAndSizes(t *testing.T) {
 func TestScanDryRunOutputIsSorted(t *testing.T) {
 	root := newScanWorkspace(t)
 
-	run := execScan(t, "--dry-run", "--path", root)
-	if run.err != nil {
-		t.Fatalf("dry-run failed: %v", run.err)
+	first := execScan(t, "--dry-run", "--path", root)
+	if first.err != nil {
+		t.Fatalf("dry-run failed: %v", first.err)
 	}
-	alpha := strings.Index(run.stdout, "alpha/service.go")
-	zeta := strings.Index(run.stdout, "zeta/handler.go")
-	if alpha < 0 || zeta < 0 || alpha > zeta {
-		t.Fatalf("source files not sorted by path:\n%s", run.stdout)
+	second := execScan(t, "--dry-run", "--path", root)
+	if second.err != nil {
+		t.Fatalf("dry-run failed: %v", second.err)
+	}
+	if first.stdout != second.stdout {
+		t.Fatalf("dry-run output is not deterministic:\n%s\n---\n%s", first.stdout, second.stdout)
+	}
+	b1 := strings.Index(first.stdout, "Batch 1/")
+	b2 := strings.Index(first.stdout, "Batch 2/")
+	if b1 < 0 || b2 < 0 || b1 > b2 {
+		t.Fatalf("batches not listed in index order:\n%s", first.stdout)
 	}
 }
 
@@ -232,7 +239,7 @@ func TestRenderDryRunGroupsSkippedByReason(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	if err := renderDryRun(&buf, result); err != nil {
+	if err := renderDryRun(&buf, result, domain.BatchPlan{}, 500000); err != nil {
 		t.Fatalf("renderDryRun: %v", err)
 	}
 	out := buf.String()
@@ -246,5 +253,80 @@ func TestRenderDryRunGroupsSkippedByReason(t *testing.T) {
 	}
 	if strings.Index(out, "a.bin") > strings.Index(out, "b.bin") {
 		t.Fatalf("skipped paths not sorted:\n%s", out)
+	}
+}
+
+func TestRenderDryRunListsBatchesWithoutSourceContent(t *testing.T) {
+	result := domain.ScanResult{
+		Scope:  domain.ScopeFull,
+		Stacks: []domain.Stack{"go"},
+		Files: []domain.SourceFile{
+			{Path: "internal/a.go", Language: "go", SizeBytes: 10, Content: []byte(sourceMarker)},
+			{Path: "internal/b.go", Language: "go", SizeBytes: 20, Content: []byte(sourceMarker)},
+		},
+		Manifests: []domain.ManifestFile{{Path: "go.mod", Ecosystem: "go", SizeBytes: 5, Content: []byte(sourceMarker)}},
+	}
+	plan := domain.BatchPlan{
+		TotalFiles: 2,
+		TotalChars: 1200,
+		Batches: []domain.AnalysisBatch{
+			{
+				Index:      2,
+				Total:      2,
+				TotalChars: 300,
+				Files:      []domain.BatchFile{{Path: "internal/b.go", Role: domain.RoleService, SizeBytes: 20}},
+			},
+			{
+				Index:      1,
+				Total:      2,
+				TotalChars: 900,
+				Files: []domain.BatchFile{
+					{Path: "internal/a.go", Role: domain.RoleEntrypoint, SizeBytes: 10},
+					{Path: "internal/c.go", Role: domain.RoleService, SizeBytes: 30},
+				},
+				Manifests: []domain.ManifestFile{{Path: "go.mod", Ecosystem: "go", SizeBytes: 5}},
+			},
+		},
+		Skipped: []domain.SkippedFile{{Path: "big.go", Reason: domain.SkipReasonBatchBudget}},
+	}
+
+	var buf bytes.Buffer
+	if err := renderDryRun(&buf, result, plan, 500000); err != nil {
+		t.Fatalf("renderDryRun: %v", err)
+	}
+	out := buf.String()
+	if strings.Contains(out, sourceMarker) {
+		t.Fatalf("dry-run output leaked source content:\n%s", out)
+	}
+	if !strings.Contains(out, "Batches: 2") {
+		t.Fatalf("missing batch count:\n%s", out)
+	}
+	first := strings.Index(out, "Batch 1/2")
+	second := strings.Index(out, "Batch 2/2")
+	if first < 0 || second < 0 || first > second {
+		t.Fatalf("batches not ordered by index:\n%s", out)
+	}
+	if !strings.Contains(out, "entrypoint=1 service=1") {
+		t.Fatalf("roles should be ordered by precedence:\n%s", out)
+	}
+	if !strings.Contains(out, "batch_budget_exceeded (1)") {
+		t.Fatalf("budget skip not grouped by reason:\n%s", out)
+	}
+	if strings.Index(out, "internal/a.go") > strings.Index(out, "internal/c.go") {
+		t.Fatalf("batch files not sorted by path:\n%s", out)
+	}
+}
+
+func TestScanWithoutDryRunReportsPhase03(t *testing.T) {
+	root := newScanWorkspace(t)
+	run := execScan(t, "--path", root)
+	if run.err == nil {
+		t.Fatal("expected submission to be unavailable")
+	}
+	if !strings.Contains(run.err.Error(), "Phase 03") {
+		t.Fatalf("error should reference Phase 03: %v", run.err)
+	}
+	if strings.Contains(run.err.Error(), "Phase 02") {
+		t.Fatalf("error still references Phase 02: %v", run.err)
 	}
 }

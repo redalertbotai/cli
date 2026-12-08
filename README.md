@@ -6,20 +6,24 @@ it walks a workspace, detects the stacks and dependency manifests in use, and
 prepares code slices for analysis. Source code is never written to disk by the
 client and never logged.
 
-Status: the offline inventory (`scan --dry-run`) and credential management
-(`auth`) are implemented. Submitting analyses to the API (`scan` without
-`--dry-run`) validates configuration and then stops; submission is delivered in
-a later release.
+Status: the offline inventory (`scan --dry-run`), the offline code slicing that
+groups files into analysis batches, and credential management (`auth`) are
+implemented. Submitting analyses to the API (`scan` without `--dry-run`)
+validates configuration and then stops; submission is delivered in a later
+release.
 
 ## Requirements
 
 - Go 1.23 or newer.
+- CGO enabled (`CGO_ENABLED=1`, the Go default on most hosts). The AST parser
+  uses Tree-sitter through its C bindings, so the build fails without a C
+  toolchain when CGO is disabled.
 - `git` on `PATH` is optional; it is only needed for `--diff` and `--staged`.
 
 ## Build
 
 ```sh
-go build -o bin/redalert ./cmd/redalert
+CGO_ENABLED=1 go build -o bin/redalert ./cmd/redalert
 ```
 
 Build with version metadata (see [Version](#version)):
@@ -88,16 +92,50 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--format` | `terminal` | Report format: `terminal`, `markdown`, `json` or `sarif`. With `--dry-run` only `terminal` is rendered. |
 | `--out <file>` | — | Write the dry-run report to a file instead of stdout. A newly created file uses mode `0600`; an existing file keeps its permissions. |
 | `--api-url` | unset | API base URL. HTTPS is required; plain HTTP is accepted only for `localhost` and `127.0.0.1`. |
-| `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch. Must be positive. |
+| `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch, counting file contents, manifests and a fixed per-item JSON overhead. Files that exceed the budget on their own are skipped with reason `batch_budget_exceeded`. Must be positive. |
 | `--llm-base-url` | — | BYOK: base URL of your own LLM endpoint. |
 | `--llm-api-key` | — | BYOK: API key for your LLM endpoint. Kept in memory for the invocation; never persisted or logged. |
 | `--llm-model` | — | BYOK: model name for your LLM endpoint. |
-| `--dry-run` | `false` | Print the offline inventory (scope, stacks, file and manifest paths with sizes, skipped entries by reason). Makes no network request. |
+| `--dry-run` | `false` | Render the offline batch plan (scope, stacks, batches with their files, roles and sizes, attached manifests, coverage, and skipped entries by reason). Makes no network request. |
 
 BYOK flags are all-or-none: `--llm-base-url`, `--llm-api-key` and `--llm-model`
 must be provided together, otherwise the command fails before any work starts.
 
 Dry runs never print file contents.
+
+### Code slicing and batches
+
+Before a dry run is printed, `scan` slices the scanned source files into
+analysis batches. The pipeline runs offline in three stages:
+
+1. **Extraction** (`internal/slicer/ast`): Tree-sitter parses each supported
+   file (`.go`, `.java`, `.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` and
+   `.cjs`) and collects its imports, symbols and a role: `entrypoint`,
+   `service`, `repository`, `config` or `shared`. Files without a supported
+   grammar, or whose role cannot be inferred, get the role `shared`.
+2. **Import graph** (`internal/slicer/graph`): import hints are resolved to
+   in-repo files. Go imports resolve through the module path in `go.mod`, Java
+   through dotted package paths, Python through relative and package imports,
+   and JS/TS through relative paths and `tsconfig.json` aliases. Only
+   `tsconfig.json` at the workspace root is read; without it the default alias
+   `@/*` maps to `./src/*`. No network access is involved.
+3. **Packing** (`internal/slicer/packer`): files are grouped so that an
+   entrypoint stays with the services and repositories it imports whenever the
+   budget allows. Manifests are attached only to batches whose languages match
+   their ecosystem (for example `go.mod` to Go, `package.json` to npm).
+
+Each batch's size is the sum of file contents plus manifest contents, plus a
+fixed overhead of 128 characters per item to cover JSON keys and escaping. The
+budget is set by `--max-payload-chars`. A file that cannot fit in any batch on
+its own is not truncated; it is listed as skipped with reason
+`batch_budget_exceeded` and appears in the coverage line of the dry-run report.
+
+The dry-run report lists the batch count, the budget, and for each batch its
+file and manifest counts, character total and roles, followed by a coverage
+summary (`source files X/Y in batches; manifests X/Y attached`).
+
+Submission to the API is not part of this stage; the batch plan is only
+computed and printed.
 
 ### Version
 

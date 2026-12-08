@@ -9,38 +9,122 @@ import (
 	"github.com/redalertbotai/red-alert-bot-cli/internal/domain"
 )
 
-// renderDryRun writes the offline inventory of result to w. Only paths and
-// sizes are printed for files and manifests, so source content and secrets
-// never reach the output. Every list is sorted for deterministic output.
-func renderDryRun(w io.Writer, result domain.ScanResult) error {
+// renderDryRun writes the offline batch plan of a scan to w. Only paths, roles,
+// languages and sizes are printed; source content and secrets never reach the
+// output. Batches are ordered by Index and every list is sorted, so the output
+// is deterministic for the same inputs.
+func renderDryRun(w io.Writer, result domain.ScanResult, plan domain.BatchPlan, maxPayloadChars int64) error {
 	var b strings.Builder
 
 	b.WriteString("Dry run: no network requests were made.\n")
 	fmt.Fprintf(&b, "Scope: %s\n", result.Scope)
 	fmt.Fprintf(&b, "Stacks: %s\n", formatStacks(result.Stacks))
-
-	files := make([]domain.SourceFile, len(result.Files))
-	copy(files, result.Files)
-	sort.SliceStable(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	fmt.Fprintf(&b, "Source files: %d\n", len(files))
-	for _, file := range files {
-		fmt.Fprintf(&b, "  %s\t%d bytes\n", file.Path, file.SizeBytes)
-	}
-
-	manifests := make([]domain.ManifestFile, len(result.Manifests))
-	copy(manifests, result.Manifests)
-	sort.SliceStable(manifests, func(i, j int) bool { return manifests[i].Path < manifests[j].Path })
-	fmt.Fprintf(&b, "Manifests: %d\n", len(manifests))
-	for _, manifest := range manifests {
-		fmt.Fprintf(&b, "  %s\t%d bytes\n", manifest.Path, manifest.SizeBytes)
-	}
-
-	writeSkipped(&b, result.Skipped)
+	writeBatches(&b, plan, maxPayloadChars)
+	writeCoverage(&b, result, plan)
+	writeSkipped(&b, mergeSkipped(result.Skipped, plan.Skipped))
 
 	if _, err := io.WriteString(w, b.String()); err != nil {
 		return fmt.Errorf("write dry-run report: %w", err)
 	}
 	return nil
+}
+
+// writeBatches appends the batch summary followed by one block per batch.
+func writeBatches(b *strings.Builder, plan domain.BatchPlan, maxPayloadChars int64) {
+	batches := make([]domain.AnalysisBatch, len(plan.Batches))
+	copy(batches, plan.Batches)
+	sort.SliceStable(batches, func(i, j int) bool { return batches[i].Index < batches[j].Index })
+
+	fmt.Fprintf(b, "Batches: %d (budget: %d chars per batch, total chars: %d)\n",
+		len(batches), maxPayloadChars, plan.TotalChars)
+	for _, batch := range batches {
+		total := batch.Total
+		if total <= 0 {
+			total = len(batches)
+		}
+		fmt.Fprintf(b, "Batch %d/%d: files=%d manifests=%d chars=%d/%d roles: %s\n",
+			batch.Index, total, len(batch.Files), len(batch.Manifests),
+			batch.TotalChars, maxPayloadChars, formatRoles(batch.Files))
+
+		files := make([]domain.BatchFile, len(batch.Files))
+		copy(files, batch.Files)
+		sort.SliceStable(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+		for _, file := range files {
+			fmt.Fprintf(b, "  %-12s %s\t%d bytes\n", roleLabel(file.Role), file.Path, file.SizeBytes)
+		}
+
+		manifests := make([]domain.ManifestFile, len(batch.Manifests))
+		copy(manifests, batch.Manifests)
+		sort.SliceStable(manifests, func(i, j int) bool { return manifests[i].Path < manifests[j].Path })
+		for _, manifest := range manifests {
+			fmt.Fprintf(b, "  %-12s %s\t%d bytes\n", "manifest", manifest.Path, manifest.SizeBytes)
+		}
+	}
+}
+
+// writeCoverage reports how much of the scanned inventory made it into batches.
+func writeCoverage(b *strings.Builder, result domain.ScanResult, plan domain.BatchPlan) {
+	files := make(map[string]struct{})
+	manifests := make(map[string]struct{})
+	for _, batch := range plan.Batches {
+		for _, file := range batch.Files {
+			files[file.Path] = struct{}{}
+		}
+		for _, manifest := range batch.Manifests {
+			manifests[manifest.Path] = struct{}{}
+		}
+	}
+	fmt.Fprintf(b, "Coverage: source files %d/%d in batches; manifests %d/%d attached\n",
+		len(files), len(result.Files), len(manifests), len(result.Manifests))
+}
+
+// mergeSkipped combines scanner and batch-budget skips, dropping exact
+// duplicates of the same path and reason.
+func mergeSkipped(scanner, budget []domain.SkippedFile) []domain.SkippedFile {
+	seen := make(map[string]struct{}, len(scanner)+len(budget))
+	merged := make([]domain.SkippedFile, 0, len(scanner)+len(budget))
+	for _, entry := range append(append([]domain.SkippedFile{}, scanner...), budget...) {
+		key := entry.Reason + "\x00" + entry.Path
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		merged = append(merged, entry)
+	}
+	return merged
+}
+
+// formatRoles returns the role counts of files, ordered by role precedence and
+// then by name, for example "entrypoint=1 service=2".
+func formatRoles(files []domain.BatchFile) string {
+	counts := make(map[string]int)
+	for _, file := range files {
+		counts[roleLabel(file.Role)]++
+	}
+	if len(counts) == 0 {
+		return "none"
+	}
+	names := make([]string, 0, len(counts))
+	for name := range counts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	sort.SliceStable(names, func(i, j int) bool {
+		return domain.CompareRoles(domain.FileRole(names[i]), domain.FileRole(names[j])) < 0
+	})
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, fmt.Sprintf("%s=%d", name, counts[name]))
+	}
+	return strings.Join(parts, " ")
+}
+
+// roleLabel returns the role name, or "unknown" when the role is empty.
+func roleLabel(role domain.FileRole) string {
+	if role == "" {
+		return "unknown"
+	}
+	return string(role)
 }
 
 // formatStacks returns the sorted stack names joined by commas, or "none".
