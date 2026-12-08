@@ -1,2 +1,432 @@
-# cli
-Local AI-powered AppSec code security scanner CLI with AST call-graph slicing, zero code retention, and BYOK support.
+# redalert — Red Alert Bot CLI
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/redalertbotai/cli)](https://github.com/redalertbotai/cli/releases)
+[![CI](https://github.com/redalertbotai/cli/actions/workflows/ci.yml/badge.svg)](https://github.com/redalertbotai/cli/actions/workflows/ci.yml)
+
+`redalert` is the official cross-platform command-line client for
+[Red Alert Bot](https://redalertbot.ai). It runs locally as a stateless client:
+it walks a workspace, detects the stacks and dependency manifests in use, and
+prepares code slices for analysis. Source code is never written to disk by the
+client and never logged.
+
+Status: the offline inventory (`scan --dry-run`), the offline code slicing that
+groups files into analysis batches, credential management (`auth`), and the
+online scan flow — auth-status handshake, batch submission with a bounded worker
+pool, polling to a terminal state, progress on stderr, the `>5`-batch `--yes`
+guard, and the consolidated report with the `--fail-on` gate — in `terminal`,
+`markdown`, `json` and `sarif` formats — are implemented.
+
+## Overview
+
+Red Alert Bot analyses code for application-security issues. The CLI is the
+local half of that flow: it prepares what to send and renders what comes back,
+and it keeps no state of its own beyond the API key you choose to store.
+
+- **Local scanning:** walks a workspace or a git diff, applying `.gitignore`,
+  `.redalertignore` and a built-in sensitive-file blocklist.
+- **Offline preparation:** detects stacks and dependency manifests, slices the
+  source into cohesive analysis batches, and can print that plan without any
+  network request (`--dry-run`).
+- **Online analysis:** submits batches to the Red Alert Bot API through a bounded
+  worker pool, polls each analysis to a terminal state, and consolidates the
+  findings and dependency (SCA) results into one report.
+- **CI-friendly output:** terminal, Markdown, JSON and SARIF v2.1.0 reports, and
+  a `--fail-on` severity gate with a dedicated exit code.
+
+## Architecture
+
+`redalert` is a stateless, zero-retention client. Each `scan` runs as a single
+pipeline and then exits:
+
+```text
+workspace / git diff
+  └─► scanner   walk files, apply ignore rules and the sensitive blocklist,
+                detect stacks and manifests
+  └─► slicer    extract imports and symbols (Tree-sitter), resolve in-repo
+                imports, pack cohesive batches under the payload budget
+  └─► client    authenticate, submit batches (bounded concurrency, Retry-After
+                aware), poll to terminal state
+  └─► report    deduplicate by fingerprint, merge code and SCA findings,
+                render the report, apply the --fail-on gate
+```
+
+Guarantees that follow from this design:
+
+- Source code is read from disk only to build batches and is sent only to the
+  Red Alert Bot API. It is not written to any local file or log, including under
+  `--verbose`.
+- Sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+  `id_rsa*`, `id_ed25519*`, `*.credentials`) are never opened.
+- The only local state is the optional configuration file
+  `~/.redalert/config.yaml`, written with mode `0600`.
+- The API endpoint must use HTTPS. Plain HTTP is accepted only for `localhost`
+  and `127.0.0.1`, for local testing.
+
+## Installation
+
+Pick one channel. Every release is published with a `checksums.txt` file
+containing SHA-256 digests of its archives.
+
+### Install script (Linux and macOS)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/redalertbotai/cli/main/scripts/install.sh | sh
+```
+
+The script detects your OS and architecture, downloads the matching archive
+and `checksums.txt`, verifies the digest, and only then installs the binary. It
+installs to `INSTALL_DIR` when set, otherwise to `~/.local/bin`. Set `VERSION`
+to pin a release; the default is the latest one.
+
+### Install script (Windows PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/redalertbotai/cli/main/scripts/install.ps1 | iex
+```
+
+The script downloads the Windows archive and `checksums.txt`, compares the
+SHA-256 hash with `Get-FileHash`, and aborts on any mismatch. It installs to
+`%LOCALAPPDATA%\Programs\redalert\bin` and adds that directory to your user
+`PATH` when it is missing.
+
+### GitHub Releases
+
+Download the archive for your platform from the
+[Releases page](https://github.com/redalertbotai/cli/releases),
+check it against `checksums.txt`, extract it and put `redalert` on your `PATH`.
+Archives include the `LICENSE` and this `README.md`.
+
+### Docker (GHCR)
+
+The image is published to GitHub Container Registry. It runs `redalert` as a
+non-root user with the workspace at `/workspace`:
+
+```sh
+docker run --rm -v "$PWD:/workspace" \
+  -e REDALERT_API_KEY \
+  ghcr.io/redalertbotai/cli:latest scan --dry-run
+```
+
+Pass the API key through the environment (`-e REDALERT_API_KEY`) rather than as
+a command-line flag. The image is based on Debian (glibc); Alpine-based images
+are not supported.
+
+### Go toolchain
+
+```sh
+go install github.com/redalertbotai/cli/cmd/redalert@latest
+```
+
+This requires Go 1.23+ and `CGO_ENABLED=1` with a C toolchain, because the AST
+parser links Tree-sitter. Binaries built this way report the `dev` version (see
+[Version](#version)).
+
+## Quick start
+
+```sh
+# 1. Store your API key (hidden prompt; the key is written with mode 0600).
+redalert auth login
+
+# 2. Confirm the key source without contacting the network.
+redalert auth status --offline
+
+# 3. Inspect what would be scanned, offline.
+redalert scan --dry-run
+
+# 4. Run the scan. Fails with exit code 2 on high or critical findings.
+redalert scan --fail-on high
+
+# 5. Write a SARIF report for code-scanning tools.
+redalert scan --format sarif --out redalert.sarif
+```
+
+Use `--yes` in CI to skip the confirmation prompt that appears when a plan has
+more than 5 batches. A non-interactive run without `--yes` fails before
+submitting anything in that case.
+
+## Requirements
+
+- Go 1.23 or newer.
+- CGO enabled (`CGO_ENABLED=1`, the Go default on most hosts). The AST parser
+  uses Tree-sitter through its C bindings, so the build fails without a C
+  toolchain when CGO is disabled.
+- `git` on `PATH` is optional; it is only needed for `--diff` and `--staged`.
+
+## Build
+
+```sh
+CGO_ENABLED=1 go build -o bin/redalert ./cmd/redalert
+```
+
+Build with version metadata (see [Version](#version)):
+
+```sh
+go build -ldflags "-X github.com/redalertbotai/cli/internal/cli.Version=1.0.0 \
+  -X github.com/redalertbotai/cli/internal/cli.Commit=$(git rev-parse --short HEAD) \
+  -X github.com/redalertbotai/cli/internal/cli.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  -o bin/redalert ./cmd/redalert
+```
+
+## Test, vet and lint
+
+The test suite is fully offline: HTTP behaviour is exercised with
+`net/http/httptest` and fixtures under `testdata/`. Git-dependent tests skip
+when `git` is not installed.
+
+```sh
+go test -race ./...
+go vet ./...
+golangci-lint run
+```
+
+The same checks run in `.github/workflows/ci.yml` (build, test, vet and lint),
+without secrets and without any network call to the Red Alert Bot API or to LLM
+providers.
+
+## Usage
+
+```sh
+./bin/redalert --help
+./bin/redalert version
+./bin/redalert scan --help
+```
+
+Global flags: `--verbose` (debug logs on stderr) and `--quiet` (warnings and
+errors only). If both are set, `--verbose` takes precedence.
+
+### Authentication
+
+| Command | Purpose |
+|---------|---------|
+| `redalert auth login [--api-key <key>] [--api-url <url>]` | Store the API key in `~/.redalert/config.yaml` (mode `0600`). Without `--api-key`, a hidden terminal prompt asks for it. |
+| `redalert auth logout` | Remove the stored API key from the config file. |
+| `redalert auth status` | Check the key against the API (`GET /v1/cli/auth/status`) and show tenant, plan, quota and the maximum payload size. |
+| `redalert auth status --offline` | Skip the network call and only report whether a key is configured and its source: flag, env, file or none. |
+
+`auth login` and `auth logout` never contact the network; `auth status` does
+unless `--offline` is given. The config directory can be moved
+with `REDALERT_HOME`. The `REDALERT_API_KEY` environment variable takes
+precedence over the stored key; prefer it or the hidden prompt over
+`--api-key` so the key does not end up in shell history.
+
+### `scan`
+
+```sh
+./bin/redalert scan --path . --dry-run
+./bin/redalert scan --diff origin/main --dry-run
+./bin/redalert scan --staged --dry-run --out inventory.txt
+./bin/redalert scan --fail-on high --concurrency 5 --yes
+./bin/redalert scan --format json --fail-on high --yes > report.json
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--path` | `.` | Workspace directory to scan. |
+| `--diff <base-ref>` | — | Scan only files changed between `<base-ref>` and HEAD. Mutually exclusive with `--staged`. |
+| `--staged` | `false` | Scan only files staged in the git index. Mutually exclusive with `--diff`. |
+| `--fail-on` | `high` | Lowest severity that makes the command fail: `critical`, `high`, `medium`, `low` or `none`. Exit code `2` when findings meet or exceed it. |
+| `--format` | `terminal` | Report format: `terminal`, `markdown`, `json` or `sarif`. With `--dry-run` only `terminal` is rendered. See [Report formats](#report-formats). |
+| `--out <file>` | — | Write the report to a file instead of stdout. The file is created with mode `0600` (owner read/write only) and its parent directories are created when missing; a confirmation line `Report saved to <file>` goes to stderr and stdout stays empty. Works for dry-run and online scans. |
+| `--no-color` | `false` | Disable ANSI colors in terminal reports. The `NO_COLOR` environment variable has the same effect. Colors are also off when stdout is not a terminal and whenever `--out` is set. |
+| `--api-url` | unset | API base URL. HTTPS is required; plain HTTP is accepted only for `localhost` and `127.0.0.1`. |
+| `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch, counting file contents, manifests and a fixed per-item JSON overhead. The effective budget is the smaller of this value and the server-reported ceiling. Files that exceed the budget on their own are skipped with reason `batch_budget_exceeded`. Must be positive. |
+| `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`. |
+| `--poll-timeout` | `305s` | Maximum time to wait for each batch analysis to reach a terminal state. Must be positive. |
+| `--yes`, `-y` | `false` | Submit without the confirmation prompt. Without it, a plan with more than 5 batches requires an interactive terminal and an explicit confirmation; a non-interactive run fails before submitting anything. |
+| `--llm-base-url` | — | BYOK: base URL of your own LLM endpoint. |
+| `--llm-api-key` | — | BYOK: API key for your LLM endpoint. Kept in memory for the invocation; never persisted or logged. |
+| `--llm-model` | — | BYOK: model name for your LLM endpoint. |
+| `--dry-run` | `false` | Render the offline batch plan (scope, stacks, batches with their files, roles and sizes, attached manifests, coverage, and skipped entries by reason). Makes no network request. |
+
+BYOK flags are all-or-none: `--llm-base-url`, `--llm-api-key` and `--llm-model`
+must be provided together, otherwise the command fails before any work starts.
+
+Dry runs never print file contents.
+
+#### Report formats
+
+Online scans produce one consolidated report that merges code findings and
+software composition analysis (SCA) dependency vulnerabilities, deduplicated by
+fingerprint, with a coverage summary (files and manifests scanned, batches
+executed and completed, skipped entries). The report is the same for every
+format:
+
+- `terminal` (default): human-readable summary; ANSI colors only on a TTY.
+- `markdown`: Markdown report with the same sections and coverage summary.
+- `json`: versioned machine-readable report (`schemaVersion` `1.0`); empty
+  collections are `[]`, never `null`.
+- `sarif`: SARIF v2.1.0 log for code-scanning tools.
+
+The `--fail-on` gate is applied after the report is written, so an `--out` file
+is available even when the command exits with code `2`.
+
+### Code slicing and batches
+
+Before a dry run is printed, `scan` slices the scanned source files into
+analysis batches. The pipeline runs offline in three stages:
+
+1. **Extraction** (`internal/slicer/ast`): Tree-sitter parses each supported
+   file (`.go`, `.java`, `.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` and
+   `.cjs`) and collects its imports, symbols and a role: `entrypoint`,
+   `service`, `repository`, `config` or `shared`. Files without a supported
+   grammar, or whose role cannot be inferred, get the role `shared`.
+2. **Import graph** (`internal/slicer/graph`): import hints are resolved to
+   in-repo files. Go imports resolve through the module path in `go.mod`, Java
+   through dotted package paths, Python through relative and package imports,
+   and JS/TS through relative paths and `tsconfig.json` aliases. Only
+   `tsconfig.json` at the workspace root is read; without it the default alias
+   `@/*` maps to `./src/*`. No network access is involved.
+3. **Packing** (`internal/slicer/packer`): files are grouped so that an
+   entrypoint stays with the services and repositories it imports whenever the
+   budget allows. Manifests are attached only to batches whose languages match
+   their ecosystem (for example `go.mod` to Go, `package.json` to npm).
+
+Each batch's size is the sum of file contents plus manifest contents, plus a
+fixed overhead of 128 characters per item to cover JSON keys and escaping. The
+budget is set by `--max-payload-chars`. A file that cannot fit in any batch on
+its own is not truncated; it is listed as skipped with reason
+`batch_budget_exceeded` and appears in the coverage line of the dry-run report.
+
+The dry-run report lists the batch count, the budget, and for each batch its
+file and manifest counts, character total and roles, followed by a coverage
+summary (`source files X/Y in batches; manifests X/Y attached`).
+
+Submission to the API is not part of this stage; the batch plan is only
+computed and printed.
+
+### Version
+
+```sh
+./bin/redalert version
+# redalert dev (commit none, built unknown)
+```
+
+The version, commit SHA and build date are set at link time with `-ldflags "-X"`
+on these variables in `internal/cli`:
+
+- `github.com/redalertbotai/cli/internal/cli.Version`
+- `github.com/redalertbotai/cli/internal/cli.Commit`
+- `github.com/redalertbotai/cli/internal/cli.Date`
+
+Unreleased builds default to `dev`, `none` and `unknown`.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success. |
+| `1` | Error: invalid usage or flags, configuration or I/O failure, or runtime error. |
+| `2` | Findings meet or exceed the `--fail-on` severity. |
+
+## Environment variables
+
+Precedence for each setting is: command-line flag, then environment variable,
+then the configuration file, then the built-in default.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `REDALERT_API_KEY` | — | API key. Overrides the key stored by `auth login`. Never written to disk by the CLI. |
+| `REDALERT_API_URL` | `https://api.redalertbot.ai` | API base URL. HTTPS only, except `localhost` and `127.0.0.1`. |
+| `REDALERT_HOME` | `~/.redalert` | Alternative configuration directory. Useful for isolating tests and CI runners. |
+| `REDALERT_LLM_BASE_URL` | — | BYOK: base URL of your LLM endpoint. Same as `--llm-base-url`. |
+| `REDALERT_LLM_API_KEY` | — | BYOK: API key for your LLM endpoint. Same as `--llm-api-key`. Held in memory only. |
+| `REDALERT_LLM_MODEL` | — | BYOK: model name. Same as `--llm-model`. |
+
+Global flags, available on every command:
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--verbose` | `false` | Debug logs on stderr. Secrets and source snippets stay redacted. |
+| `--quiet` | `false` | Only warnings and errors on stderr. If both are set, `--verbose` wins. |
+
+## Bring your own LLM (BYOK)
+
+By default, analysis runs on the Red Alert Bot backend. You can instead direct
+the analysis to your own LLM endpoint:
+
+```sh
+redalert scan \
+  --llm-base-url <your-llm-base-url> \
+  --llm-model my-model \
+  --llm-api-key "$MY_LLM_KEY" \
+  --fail-on high --yes
+```
+
+The same values can come from `REDALERT_LLM_BASE_URL`, `REDALERT_LLM_API_KEY`
+and `REDALERT_LLM_MODEL`. Flags take precedence over the environment.
+
+- **All or none:** the three values must be provided together. A partial
+  configuration fails before any file is read or any request is made.
+- **Ephemeral:** the LLM API key is kept in process memory for the single
+  invocation. It is never written to `~/.redalert/config.yaml`, never printed,
+  and never logged. `auth login` does not accept LLM settings.
+- **Rejections stop the run:** if the API rejects the override
+  (`LLM_OVERRIDE_REJECTED`), the command exits with code `1` without retrying.
+- Prefer the environment variable over `--llm-api-key` so the key does not end
+  up in shell history.
+
+## Excluding files with `.redalertignore`
+
+The scanner reads `.gitignore` and `.redalertignore` files from the workspace
+and skips matching paths. Use `.redalertignore` for paths that are tracked by
+git but should not be sent for analysis, such as generated code or vendored
+fixtures:
+
+```text
+# .redalertignore
+vendor/
+**/generated/
+*.min.js
+```
+
+The sensitive-file blocklist is applied in addition to these rules and cannot
+be disabled. Check the `--dry-run` output to confirm the scope before a scan.
+
+## SARIF Viewer integration
+
+The `sarif` format produces a SARIF v2.1.0 log that VS Code can display inline:
+
+1. Generate the report:
+
+   ```sh
+   redalert scan --format sarif --out redalert.sarif --fail-on none --yes
+   ```
+
+   `--out` creates the file with mode `0600`, and stdout stays empty.
+2. Install the **SARIF Viewer** extension (`MS-SarifVSCode.sarif-viewer`) in
+   VS Code.
+3. Open `redalert.sarif` from the Explorer or run **SARIF: Open SARIF file** from
+   the command palette. Findings appear in the Problems panel and link to the
+   affected lines.
+
+The same file can be uploaded to any code-scanning service that accepts SARIF
+v2.1.0.
+
+## License
+
+Red Alert Bot CLI is released under the [MIT License](LICENSE).
+
+## Contributing and security
+
+- Report vulnerabilities through the process in [SECURITY.md](SECURITY.md).
+- Contribution guidelines are in [CONTRIBUTING.md](CONTRIBUTING.md). Release
+  history is in [CHANGELOG.md](CHANGELOG.md).
+
+## Known limitations
+
+- **Ignore rules are partial.** The walker honours `.gitignore` and
+  `.redalertignore` files and a built-in sensitive-file blocklist, but it is not
+  a full reimplementation of git's ignore semantics. Review the `--dry-run`
+  inventory before relying on the scope of a scan, and add a `.redalertignore`
+  entry for any path that must never be included.
+- **Sensitive-file blocklist is unconditional.** `.env`, `.env.*`, `*.pem`,
+  `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*` and `*.credentials` are
+  always skipped, and this cannot be disabled by ignore files.
+
+## Security
+
+- Credentials and source snippets are never written to logs, including under
+  `--verbose`.
+- The config file is written with `0600` permissions inside a `0700` directory.
+- The BYOK key is never written to disk.

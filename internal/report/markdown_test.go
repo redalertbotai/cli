@@ -1,0 +1,263 @@
+package report
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/redalertbotai/cli/internal/domain"
+)
+
+// markdownGolden is the byte-exact expected output for fixtureReport with
+// fixedOptions. It is embedded (like terminalGolden) so the test needs no
+// external fixture path. Any intentional layout change must update it.
+const markdownGolden = `# Red Alert Bot — Security Audit Report
+
+- **Date (UTC):** 2026-12-08T20:30:00Z
+- **Scope:** full
+- **Branch:** main
+- **Commit SHA:** abc1234
+- **Stacks:** java-spring
+- **Generator:** redalert v1.2.3
+
+## Executive Summary
+
+| Severity | Count |
+| --- | ---: |
+| CRITICAL | 1 |
+| HIGH | 2 |
+| MEDIUM | 1 |
+| LOW | 1 |
+| **TOTAL** | **5** |
+
+**Highest severity:** CRITICAL
+
+**Overall posture:** Critical risk. Immediate remediation is required before release. The analysis is incomplete: 1 batch(es) failed.
+
+## Dependency Vulnerabilities (SCA)
+
+| Manifest | Package | Current Version | Fixed Version | CVE | Severity |
+| --- | --- | --- | --- | --- | --- |
+| pom.xml | jackson-databind | 2.9.8 | 2.9.10.8 | CVE-2019-12384 | HIGH |
+
+## Code & Architecture Findings
+
+### [CRITICAL] Unsafe deserialization (CWE-502)
+
+- **Location:** internal/win/handler.go:10-20
+
+**Technical Analysis & Exploitation Vector**
+
+Untrusted payload is decoded without type checks.
+
+**Real-World Impact**
+
+_Not provided._
+
+**Suggested Remediation**
+
+Validate the type before decoding.
+
+### [HIGH] SQL Injection in PixController (CWE-89)
+
+- **Location:** src/pix/PixController.java:42-48
+- **Occurrences:** 2
+
+**Technical Analysis & Exploitation Vector**
+
+User input is concatenated into the query. Authorization: [REDACTED]
+
+**Real-World Impact**
+
+_Not provided._
+
+**Suggested Remediation**
+
+Use prepared statements.
+
+### [MEDIUM] Debug mode enabled in configuration (OWASP-A05)
+
+- **Location:** config/app.yaml
+
+**Technical Analysis & Exploitation Vector**
+
+REDALERT_API_KEY=[REDACTED] is stored in plain text.
+
+**Real-World Impact**
+
+_Not provided._
+
+**Suggested Remediation**
+
+Move the value to the environment.
+
+### [LOW] Verbose logging
+
+- **Location:** app/log.py:5
+
+**Technical Analysis & Exploitation Vector**
+
+_Not provided._
+
+**Real-World Impact**
+
+_Not provided._
+
+**Suggested Remediation**
+
+_Not provided._
+
+## Scan Coverage & Skipped Files
+
+- **Files scanned:** 12
+- **Manifests scanned:** 1
+- **Batches:** 2/3 completed, 1 failed
+- **Skipped files:** 1
+
+### Skipped Files
+
+**oversized** (1):
+
+- big/model.bin
+
+### Batch Failures
+
+- Batch 2 [TIMEOUT]: poll deadline exceeded
+
+`
+
+func renderMarkdown(t *testing.T, opts RenderOptions, report domain.ConsolidatedReport) string {
+	t.Helper()
+	r, err := NewRenderer(FormatMarkdown, opts)
+	if err != nil {
+		t.Fatalf("NewRenderer error: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := r.Render(&buf, report); err != nil {
+		t.Fatalf("Render error: %v", err)
+	}
+	return buf.String()
+}
+
+func TestMarkdownGolden(t *testing.T) {
+	got := renderMarkdown(t, fixedOptions(), fixtureReport(t))
+	if got != markdownGolden {
+		t.Fatalf("markdown output mismatch\n--- got ---\n%s\n--- want ---\n%s", got, markdownGolden)
+	}
+}
+
+func TestMarkdownIsDeterministic(t *testing.T) {
+	report := fixtureReport(t)
+	first := renderMarkdown(t, fixedOptions(), report)
+	second := renderMarkdown(t, fixedOptions(), report)
+	if first != second {
+		t.Fatalf("markdown output is not byte-identical across renders")
+	}
+}
+
+func TestMarkdownEscaping(t *testing.T) {
+	raw := domain.RawAnalysisResult{
+		Findings: []domain.Finding{{
+			Fingerprint:    "fp-escape",
+			Severity:       domain.SeverityHigh,
+			Category:       "CWE-79",
+			Title:          "Injected | title\nwith newline",
+			File:           "app/view.tsx",
+			StartLine:      3,
+			Description:    "Before fence\n```go\nfmt.Println(1)\n```\n# Fake heading\n- injected item\n1. injected step\n     indented block",
+			Impact:         "`````five backticks`````",
+			Recommendation: "Use > quoting\n\n\n\n||| table | row |",
+		}},
+	}
+	out := renderMarkdown(t, RenderOptions{}, domain.Consolidate(raw, domain.ReportMetadata{}))
+
+	if strings.Contains(out, "```") {
+		t.Fatalf("output still contains a fenced code block delimiter:\n%s", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "# Fake") || strings.HasPrefix(line, "- injected") {
+			t.Fatalf("free text opened a Markdown block: %q", line)
+		}
+		if strings.HasPrefix(line, "    ") {
+			t.Fatalf("free text produced an indented code block: %q", line)
+		}
+	}
+	for _, want := range []string{
+		"\\# Fake heading",
+		"\\- injected item",
+		"1\\. injected step",
+		"### [HIGH] Injected \\| title with newline (CWE-79)",
+		"Before fence",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing escaped fragment %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestEscapeMDNeutralizesFences(t *testing.T) {
+	cases := []string{"```", "````", "`````", "``````", "```go\nx\n```"}
+	for _, in := range cases {
+		got := escapeMD(in)
+		if strings.Contains(got, "```") {
+			t.Fatalf("escapeMD(%q) = %q still contains a triple backtick", in, got)
+		}
+	}
+	if got := escapeMD("a\n\n\n\nb"); got != "a\n\nb" {
+		t.Fatalf("escapeMD did not collapse blank lines: %q", got)
+	}
+}
+
+func TestMarkdownNeverEmitsANSI(t *testing.T) {
+	report := fixtureReport(t)
+	cases := map[string]RenderOptions{
+		"color_allowed": {Color: true},
+		"is_out":        {Color: true, IsOut: true},
+		"no_color":      {Color: true, NoColor: true},
+	}
+	for name, opts := range cases {
+		t.Run(name, func(t *testing.T) {
+			out := renderMarkdown(t, opts, report)
+			if strings.Contains(out, "\x1b") {
+				t.Fatalf("markdown output contains ANSI escape bytes")
+			}
+		})
+	}
+}
+
+func TestMarkdownRedactsFreeText(t *testing.T) {
+	out := renderMarkdown(t, fixedOptions(), fixtureReport(t))
+	for _, secret := range []string{"abcdef123456", "supersecret"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("markdown output leaked secret %q", secret)
+		}
+	}
+	if !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("markdown output has no redaction marker")
+	}
+}
+
+func TestMarkdownEmptyReport(t *testing.T) {
+	out := renderMarkdown(t, RenderOptions{}, domain.ConsolidatedReport{})
+	for _, want := range []string{
+		"No dependency vulnerabilities (SCA) were found",
+		"No code or architecture findings were identified.",
+		"No files were skipped.",
+		"No dependency vulnerabilities or code findings were identified in this scan.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("empty report missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestMarkdownWrapsWriteError(t *testing.T) {
+	r, err := NewRenderer(FormatMarkdown, fixedOptions())
+	if err != nil {
+		t.Fatalf("NewRenderer error: %v", err)
+	}
+	err = r.Render(failingWriter{}, fixtureReport(t))
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("Render error = %v, want wrapped write error", err)
+	}
+}

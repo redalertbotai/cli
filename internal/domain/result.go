@@ -1,0 +1,92 @@
+package domain
+
+import "time"
+
+// Finding is one code or architecture issue reported by the analysis engine.
+// Fingerprint is the deterministic identifier used for cross-batch deduplication.
+type Finding struct {
+	Fingerprint    string
+	Severity       Severity
+	Category       string
+	Title          string
+	File           string
+	StartLine      int
+	EndLine        int
+	Description    string
+	Impact         string
+	Recommendation string
+	// Occurrences counts how many batch entries produced this fingerprint.
+	// It is set by Consolidate; zero means the finding was never consolidated.
+	Occurrences int
+}
+
+// DependencyVulnerability is one software composition analysis (SCA) finding
+// tied to a dependency declared in a manifest file.
+type DependencyVulnerability struct {
+	Manifest         string
+	PackageName      string
+	InstalledVersion string
+	FixedVersion     string
+	CveID            string
+	Severity         Severity
+	Summary          string
+}
+
+// BatchResult is the normalized outcome of one completed analysis batch.
+// Status and Duration describe the asynchronous lifecycle of the batch.
+type BatchResult struct {
+	BatchIndex   int
+	AnalysisUUID string
+	Status       string
+	Duration     time.Duration
+	Findings     []Finding
+	Dependencies []DependencyVulnerability
+}
+
+// BatchFailure records a batch that did not complete successfully.
+type BatchFailure struct {
+	BatchIndex   int
+	AnalysisUUID string
+	Code         string
+	Message      string
+}
+
+// Coverage summarizes how much of the planned workspace was analyzed.
+type Coverage struct {
+	FilesScanned     int
+	ManifestsScanned int
+	TotalBatches     int
+	CompletedBatches int
+	FailedBatches    int
+	Skipped          []SkippedFile
+}
+
+// RawAnalysisResult aggregates every completed batch of a scan, plus the
+// failures and coverage metadata needed by the report stage.
+type RawAnalysisResult struct {
+	Findings     []Finding
+	Dependencies []DependencyVulnerability
+	Errors       []BatchFailure
+	Coverage     Coverage
+}
+
+// AuthStatus is the tenant state returned by GET /v1/cli/auth/status.
+// MaxPayloadChars is the server-side ceiling for a single batch; zero means
+// the server did not report one.
+type AuthStatus struct {
+	Valid           bool
+	TenantSlug      string
+	Plan            string
+	QuotaRemaining  int64
+	MaxPayloadChars int
+}
+
+// SubmissionAck is the accepted response of POST /v1/cli/analyses.
+// PollAfter is the server-suggested delay before the first poll.
+type SubmissionAck struct {
+	AnalysisUUID string
+	Status       string
+	StatusURL    string
+	Replayed     bool
+	PollAfter    time.Duration
+}
