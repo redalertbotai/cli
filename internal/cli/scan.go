@@ -2,12 +2,12 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -17,6 +17,7 @@ import (
 	"github.com/redalertbotai/cli/internal/client"
 	"github.com/redalertbotai/cli/internal/config"
 	"github.com/redalertbotai/cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/report"
 	"github.com/redalertbotai/cli/internal/scanner"
 	"github.com/redalertbotai/cli/internal/slicer"
 )
@@ -51,6 +52,9 @@ const (
 	formatMarkdown               = "markdown"
 	formatJSON                   = "json"
 	formatSARIF                  = "sarif"
+	flagNoColor                  = "no-color"
+	// batchStatusCompleted is the BatchResult.Status of a successful batch.
+	batchStatusCompleted = "COMPLETED"
 )
 
 // supportedFormats lists the report formats accepted by --format.
@@ -69,6 +73,22 @@ type scanDeps struct {
 	// isTerminal reports whether r is an interactive terminal, which gates the
 	// confirmation prompt.
 	isTerminal func(r io.Reader) bool
+	// clock supplies the report timestamp and scan duration. Nil means systemClock.
+	clock domain.Clock
+}
+
+// systemClock is the production domain.Clock.
+type systemClock struct{}
+
+// Now returns the current wall-clock time.
+func (systemClock) Now() time.Time { return time.Now() }
+
+// clockOrDefault returns the configured clock, or systemClock when none is set.
+func (d scanDeps) clockOrDefault() domain.Clock {
+	if d.clock == nil {
+		return systemClock{}
+	}
+	return d.clock
 }
 
 // defaultScanDeps wires the production dependencies.
@@ -78,6 +98,7 @@ func defaultScanDeps() scanDeps {
 		newClient:  client.New,
 		git:        scanner.NewGitCLI(),
 		isTerminal: isTerminalReader,
+		clock:      systemClock{},
 	}
 }
 
@@ -85,6 +106,17 @@ func defaultScanDeps() scanDeps {
 func isTerminalReader(r io.Reader) bool {
 	file, ok := r.(*os.File)
 	return ok && term.IsTerminal(int(file.Fd()))
+}
+
+// isTerminalWriter reports whether w is an *os.File attached to a terminal.
+func isTerminalWriter(w io.Writer) bool {
+	file, ok := w.(*os.File)
+	return ok && term.IsTerminal(int(file.Fd()))
+}
+
+// noColorRequested reports whether the NO_COLOR convention disables ANSI output.
+func noColorRequested(getenv config.EnvFunc) bool {
+	return getenv("NO_COLOR") != ""
 }
 
 // scanFlags holds the raw values of the scan flags.
@@ -100,6 +132,7 @@ type scanFlags struct {
 	maxPayloadChars int64
 	llm             config.LLMOverride
 	dryRun          bool
+	noColor         bool
 	concurrency     int
 	pollTimeout     time.Duration
 	yes             bool
@@ -144,14 +177,15 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.StringVar(&f.diff, flagDiff, "", "scan only files changed between `<base-ref>` and HEAD")
 	flags.BoolVar(&f.staged, flagStaged, false, "scan only files staged in the git index")
 	flags.StringVar(&f.failOn, flagFailOn, defaultFailOn, "lowest severity that makes the command fail: critical, high, medium, low or none")
-	flags.StringVar(&f.format, flagFormat, defaultFormat, "report format: terminal or json for online scans; terminal only for --dry-run")
-	flags.StringVar(&f.out, flagOut, "", "write the dry-run report to this file instead of stdout")
+	flags.StringVar(&f.format, flagFormat, defaultFormat, "report format: terminal, markdown, json or sarif; terminal only for --dry-run")
+	flags.StringVar(&f.out, flagOut, "", "write the report to this file instead of stdout")
 	flags.StringVar(&f.apiURL, flagAPIURL, "", "Red Alert Bot API base URL (HTTPS, or localhost for tests)")
 	flags.Int64Var(&f.maxPayloadChars, flagMaxPayloadChars, defaultMaxPayloadChars, "maximum serialized characters per analysis batch, counting file contents, manifests and per-item JSON overhead; files that exceed it alone are skipped with reason batch_budget_exceeded")
 	flags.StringVar(&f.llm.BaseURL, flagLLMBaseURL, "", "BYOK LLM base URL; requires --llm-api-key and --llm-model")
 	flags.StringVar(&f.llm.APIKey, flagLLMAPIKey, "", "BYOK LLM API key, kept in memory only; requires --llm-base-url and --llm-model")
 	flags.StringVar(&f.llm.Model, flagLLMModel, "", "BYOK LLM model name; requires --llm-base-url and --llm-api-key")
 	flags.BoolVar(&f.dryRun, flagDryRun, false, "print the offline inventory without any network request")
+	flags.BoolVar(&f.noColor, flagNoColor, false, "disable ANSI colors in terminal reports")
 	flags.IntVar(&f.concurrency, flagConcurrency, defaultConcurrency, "analysis batches submitted in parallel, from 1 to 10")
 	flags.DurationVar(&f.pollTimeout, flagPollTimeout, defaultPollTimeout, "maximum wait for each batch analysis to reach a terminal state")
 	flags.BoolVarP(&f.yes, flagYes, "y", false, "submit without the confirmation prompt when the plan has more than 5 batches")
@@ -278,29 +312,35 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		progress, stopProgress = startProgress(cmd.ErrOrStderr(), len(plan.Batches))
 	}
 	logger.Debug("submitting analysis batches", "batches", len(plan.Batches), "concurrency", f.concurrency)
+	clk := deps.clockOrDefault()
+	start := clk.Now()
 	results, err := c.RunBatches(ctx, plan.Batches, meta, progress)
 	stopProgress()
 	if err != nil {
 		return fmt.Errorf("analyze batches: %w", err)
 	}
 
-	summary := summarizeResults(results)
-	if f.format == formatJSON {
-		raw := domain.RawAnalysisResult{
-			Findings:     summary.findings,
-			Dependencies: summary.dependencies,
-			Coverage: domain.Coverage{
-				TotalBatches:     len(plan.Batches),
-				CompletedBatches: len(results),
-				Skipped:          plan.Skipped,
-			},
-		}
-		enc := json.NewEncoder(cmd.OutOrStdout())
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(raw); err != nil {
-			return fmt.Errorf("write json report: %w", err)
-		}
-	} else if err := renderSummary(cmd.OutOrStdout(), scope, summary); err != nil {
+	raw := aggregateBatchResults(results)
+	raw.Coverage = buildCoverage(result, plan, results)
+	consolidated := domain.Consolidate(raw, domain.ReportMetadata{
+		Scope:     scope.String(),
+		Branch:    meta.Branch,
+		CommitSHA: meta.CommitSHA,
+		Stacks:    meta.DetectedStacks,
+		Duration:  clk.Now().Sub(start),
+	})
+
+	renderer, err := report.NewRenderer(f.format, report.RenderOptions{
+		Color:       f.out == "" && isTerminalWriter(cmd.OutOrStdout()) && !f.noColor && !noColorRequested(deps.getenv),
+		NoColor:     f.noColor || noColorRequested(deps.getenv),
+		IsOut:       f.out != "",
+		Version:     Version,
+		GeneratedAt: clk.Now().UTC(),
+	})
+	if err != nil {
+		return fmt.Errorf("select report renderer: %w", err)
+	}
+	if err := renderReport(cmd, f.out, renderer, consolidated); err != nil {
 		return err
 	}
 
@@ -308,9 +348,96 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	if err != nil {
 		return fmt.Errorf("invalid --%s %q: %w", flagFailOn, f.failOn, err)
 	}
-	if domain.ExceedsThreshold(summary.highest, failOn) {
-		return fmt.Errorf("%w: highest severity %s meets --%s %s", ErrFailOnGate, summary.highest, flagFailOn, failOn)
+	highest := consolidated.Summary.HighestSeverity
+	if domain.ExceedsThreshold(highest, failOn) {
+		return fmt.Errorf("%w: highest severity %s meets --%s %s", ErrFailOnGate, highest, flagFailOn, failOn)
 	}
+	return nil
+}
+
+// aggregateBatchResults flattens the completed batch results into the raw
+// analysis input consumed by domain.Consolidate. Coverage is derived separately
+// by buildCoverage; deduplication is left to the domain layer.
+func aggregateBatchResults(results []domain.BatchResult) domain.RawAnalysisResult {
+	var raw domain.RawAnalysisResult
+	for _, result := range results {
+		raw.Findings = append(raw.Findings, result.Findings...)
+		raw.Dependencies = append(raw.Dependencies, result.Dependencies...)
+	}
+	return raw
+}
+
+// buildCoverage derives the report coverage from the scan inventory, the batch
+// plan and the batch outcomes. Skipped entries from the scanner and the slicer
+// are merged without duplicates.
+func buildCoverage(result domain.ScanResult, plan domain.BatchPlan, results []domain.BatchResult) domain.Coverage {
+	return domain.Coverage{
+		FilesScanned:     len(result.Files),
+		ManifestsScanned: len(result.Manifests),
+		TotalBatches:     len(plan.Batches),
+		CompletedBatches: countCompleted(results),
+		FailedBatches:    countFailed(results),
+		Skipped:          mergeSkipped(result.Skipped, plan.Skipped),
+	}
+}
+
+// countCompleted counts the batch results with a successful terminal status.
+// Empty entries (never filled) are not counted.
+func countCompleted(results []domain.BatchResult) int {
+	n := 0
+	for _, r := range results {
+		if r.Status == batchStatusCompleted {
+			n++
+		}
+	}
+	return n
+}
+
+// countFailed counts the batch results that reached a terminal status other
+// than COMPLETED. RunBatches reports FAILED and LLM_OVERRIDE_REJECTED batches as
+// errors and returns no results for them, so this is 0 on success; it keeps the
+// count honest should a non-error failed status ever be returned.
+func countFailed(results []domain.BatchResult) int {
+	n := 0
+	for _, r := range results {
+		if r.Status != "" && r.Status != batchStatusCompleted {
+			n++
+		}
+	}
+	return n
+}
+
+// renderReport writes the consolidated report to stdout, or to out when it is
+// set. Files are created with owner-only permissions.
+func renderReport(cmd *cobra.Command, out string, renderer report.Renderer, consolidated domain.ConsolidatedReport) error {
+	if out == "" {
+		return renderer.Render(cmd.OutOrStdout(), consolidated)
+	}
+
+	if dir := filepath.Dir(out); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create report directory: %w", err)
+		}
+	}
+	file, err := os.OpenFile(out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open report file: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = file.Close()
+		}
+	}()
+
+	if err := renderer.Render(file, consolidated); err != nil {
+		return fmt.Errorf("render report: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close report file: %w", err)
+	}
+	closed = true
+	fmt.Fprintf(cmd.ErrOrStderr(), "Report saved to %s\n", out)
 	return nil
 }
 
@@ -355,12 +482,6 @@ func (f scanFlags) validate() error {
 	}
 	if f.dryRun && f.format != formatTerminal {
 		return fmt.Errorf("--%s %s is not available with --%s; use terminal", flagFormat, f.format, flagDryRun)
-	}
-	if f.format == formatMarkdown || f.format == formatSARIF {
-		return fmt.Errorf("--%s %s is not available yet; use terminal or json", flagFormat, f.format)
-	}
-	if !f.dryRun && f.out != "" {
-		return fmt.Errorf("--%s is only available with --%s", flagOut, flagDryRun)
 	}
 	if f.maxPayloadChars <= 0 {
 		return fmt.Errorf("--%s must be positive, got %d", flagMaxPayloadChars, f.maxPayloadChars)

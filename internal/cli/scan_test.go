@@ -12,6 +12,7 @@ import (
 
 	"github.com/redalertbotai/cli/internal/config"
 	"github.com/redalertbotai/cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/report"
 )
 
 // sourceMarker is file content that must never appear in dry-run output.
@@ -305,5 +306,46 @@ func TestRenderDryRunListsBatchesWithoutSourceContent(t *testing.T) {
 	}
 	if strings.Index(out, "internal/a.go") > strings.Index(out, "internal/c.go") {
 		t.Fatalf("batch files not sorted by path:\n%s", out)
+	}
+}
+
+func TestRenderReportWritesOutFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "nested", "report.json")
+
+	renderer, err := report.NewRenderer(report.FormatJSON, report.RenderOptions{})
+	if err != nil {
+		t.Fatalf("build renderer: %v", err)
+	}
+	cmd := &cobra.Command{}
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+
+	rep := domain.Consolidate(domain.RawAnalysisResult{}, domain.ReportMetadata{Scope: "workspace"})
+	if err := renderReport(cmd, outPath, renderer, rep); err != nil {
+		t.Fatalf("renderReport: %v", err)
+	}
+
+	if got := stdout.String(); got != "" {
+		t.Fatalf("stdout not clean: %q", got)
+	}
+	if !strings.Contains(stderr.String(), "Report saved to "+outPath) {
+		t.Fatalf("stderr missing confirmation: %q", stderr.String())
+	}
+	info, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatalf("stat out file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("out file perm = %o, want 600", perm)
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read out file: %v", err)
+	}
+	if len(data) == 0 {
+		t.Fatal("out file is empty")
 	}
 }

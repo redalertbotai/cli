@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -160,16 +161,31 @@ func analysisStatusError(a analysisWire) error {
 	}
 }
 
-// findingsFromWire converts AnalysisResponse.items into domain findings.
-// An unknown severity is an error, so a malformed response is not silently
-// reported as a clean result.
-func findingsFromWire(items []analysisFindingWire) ([]domain.Finding, error) {
+// unknownSeverityCode is the fixed technical code logged when the backend sends a
+// severity outside the domain scale. No payload value is ever logged with it.
+const unknownSeverityCode = "unknown_severity"
+
+// normalizeSeverity maps a backend severity onto the domain scale. An
+// unrecognized value (INFO, UNKNOWN, empty, ...) falls back to
+// domain.SeverityNone and reports unknown=true, so the item is kept rather than
+// dropped or treated as an error.
+func normalizeSeverity(raw string) (sev domain.Severity, unknown bool) {
+	sev, err := domain.ParseSeverity(raw)
+	if err != nil {
+		return domain.SeverityNone, true
+	}
+	return sev, false
+}
+
+// findingsFromWire converts AnalysisResponse.items into domain findings. An
+// unknown severity does not fail the batch: the finding is preserved with
+// domain.SeverityNone, and one technical warning is logged per call.
+func findingsFromWire(items []analysisFindingWire) []domain.Finding {
 	out := make([]domain.Finding, 0, len(items))
+	unknown := false
 	for _, it := range items {
-		sev, err := domain.ParseSeverity(it.Severity)
-		if err != nil {
-			return nil, fmt.Errorf("finding %s: %w", it.Fingerprint, err)
-		}
+		sev, isUnknown := normalizeSeverity(it.Severity)
+		unknown = unknown || isUnknown
 		out = append(out, domain.Finding{
 			Fingerprint:    it.Fingerprint,
 			Severity:       sev,
@@ -182,5 +198,34 @@ func findingsFromWire(items []analysisFindingWire) ([]domain.Finding, error) {
 			Recommendation: it.Recommendation,
 		})
 	}
-	return out, nil
+	if unknown {
+		slog.Warn("unknown severity from backend", "code", unknownSeverityCode)
+	}
+	return out
+}
+
+// dependenciesFromWire converts AnalysisResponse.dependencies into domain SCA
+// vulnerabilities. A missing or null list yields an empty, non-nil slice so the
+// JSON output is always []. Unknown severities follow the same fallback as
+// findingsFromWire.
+func dependenciesFromWire(deps []analysisDependencyWire) []domain.DependencyVulnerability {
+	out := make([]domain.DependencyVulnerability, 0, len(deps))
+	unknown := false
+	for _, d := range deps {
+		sev, isUnknown := normalizeSeverity(d.Severity)
+		unknown = unknown || isUnknown
+		out = append(out, domain.DependencyVulnerability{
+			Manifest:         d.Manifest,
+			PackageName:      d.PackageName,
+			InstalledVersion: d.InstalledVersion,
+			FixedVersion:     d.FixedVersion,
+			CveID:            d.CveID,
+			Severity:         sev,
+			Summary:          d.Summary,
+		})
+	}
+	if unknown {
+		slog.Warn("unknown severity from backend", "code", unknownSeverityCode)
+	}
+	return out
 }

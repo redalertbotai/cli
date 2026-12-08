@@ -53,6 +53,14 @@ func findingJSON(severity, fingerprint string) string {
 // returned counter tracks POST /v1/cli/analyses calls.
 func newTestServer(t *testing.T, items string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
+	return newTestServerWithDeps(t, items, "")
+}
+
+// newTestServerWithDeps behaves like newTestServer and additionally serves
+// depsJSON, the comma-separated entries of the poll body's dependencies[] list.
+// An empty depsJSON yields an empty list.
+func newTestServerWithDeps(t *testing.T, items, depsJSON string) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
 	var posts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -66,7 +74,7 @@ func newTestServer(t *testing.T, items string) (*httptest.Server, *atomic.Int32)
 			_, _ = io.WriteString(w, onlineSubmitBody)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/analyses/u-1":
 			w.WriteHeader(http.StatusOK)
-			_, _ = fmt.Fprintf(w, `{"analysisUuid":"u-1","status":"COMPLETED","resultAvailable":true,"durationMs":1200,"items":[%s]}`, items)
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":"u-1","status":"COMPLETED","resultAvailable":true,"durationMs":1200,"items":[%s],"dependencies":[%s]}`, items, depsJSON)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `{"error":"not found"}`)
@@ -194,7 +202,7 @@ func TestScanOnlineEndToEnd(t *testing.T) {
 	if posts.Load() == 0 {
 		t.Fatal("no analysis batch was submitted")
 	}
-	for _, want := range []string{"Scan complete", "findings=1", "[HIGH]"} {
+	for _, want := range []string{"Scan Coverage", "[HIGH]", "src/A.java"} {
 		if !strings.Contains(run.stdout, want) {
 			t.Errorf("stdout missing %q:\n%s", want, run.stdout)
 		}
@@ -228,15 +236,27 @@ func TestScanOnlineJSONFormat(t *testing.T) {
 	if run.err != nil {
 		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
 	}
-	var raw domain.RawAnalysisResult
-	if err := json.Unmarshal([]byte(run.stdout), &raw); err != nil {
+	var report struct {
+		SchemaVersion string `json:"schemaVersion"`
+		Findings      []struct {
+			Fingerprint string `json:"fingerprint"`
+			Severity    string `json:"severity"`
+		} `json:"findings"`
+		Coverage struct {
+			BatchesExecuted int `json:"batchesExecuted"`
+		} `json:"coverage"`
+	}
+	if err := json.Unmarshal([]byte(run.stdout), &report); err != nil {
 		t.Fatalf("stdout is not valid JSON: %v\n%s", err, run.stdout)
 	}
-	if len(raw.Findings) != 1 {
-		t.Fatalf("findings = %d, want 1", len(raw.Findings))
+	if report.SchemaVersion != "1.0" {
+		t.Fatalf("schemaVersion = %q, want 1.0", report.SchemaVersion)
 	}
-	if raw.Coverage.TotalBatches < 1 {
-		t.Fatalf("coverage.totalBatches = %d, want >= 1", raw.Coverage.TotalBatches)
+	if len(report.Findings) != 1 || report.Findings[0].Severity != "HIGH" {
+		t.Fatalf("findings = %+v, want one HIGH finding", report.Findings)
+	}
+	if report.Coverage.BatchesExecuted < 1 {
+		t.Fatalf("coverage.batchesExecuted = %d, want >= 1", report.Coverage.BatchesExecuted)
 	}
 }
 

@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -78,19 +79,29 @@ func writeCoverage(b *strings.Builder, result domain.ScanResult, plan domain.Bat
 		len(files), len(result.Files), len(manifests), len(result.Manifests))
 }
 
-// mergeSkipped combines scanner and batch-budget skips, dropping exact
-// duplicates of the same path and reason.
-func mergeSkipped(scanner, budget []domain.SkippedFile) []domain.SkippedFile {
-	seen := make(map[string]struct{}, len(scanner)+len(budget))
-	merged := make([]domain.SkippedFile, 0, len(scanner)+len(budget))
-	for _, entry := range append(append([]domain.SkippedFile{}, scanner...), budget...) {
-		key := entry.Reason + "\x00" + entry.Path
-		if _, ok := seen[key]; ok {
-			continue
+// mergeSkipped combines scanner and slicer skip entries, removing duplicates
+// by Path and Reason, and sorts the result by Path then Reason. It always
+// returns a non-nil slice. It is shared by the dry-run report and the coverage
+// derivation of online scans.
+func mergeSkipped(scanned, planned []domain.SkippedFile) []domain.SkippedFile {
+	seen := make(map[domain.SkippedFile]struct{}, len(scanned)+len(planned))
+	merged := make([]domain.SkippedFile, 0, len(scanned)+len(planned))
+	for _, group := range [][]domain.SkippedFile{scanned, planned} {
+		for _, entry := range group {
+			key := domain.SkippedFile{Path: entry.Path, Reason: entry.Reason}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			merged = append(merged, key)
 		}
-		seen[key] = struct{}{}
-		merged = append(merged, entry)
 	}
+	slices.SortFunc(merged, func(a, b domain.SkippedFile) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Reason, b.Reason)
+	})
 	return merged
 }
 
