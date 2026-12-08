@@ -1,5 +1,9 @@
 # redalert — Red Alert Bot CLI
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/redalertbotai/cli)](https://github.com/redalertbotai/cli/releases)
+[![CI](https://github.com/redalertbotai/cli/actions/workflows/ci.yml/badge.svg)](https://github.com/redalertbotai/cli/actions/workflows/ci.yml)
+
 `redalert` is the official cross-platform command-line client for
 [Red Alert Bot](https://redalertbot.ai). It runs locally as a stateless client:
 it walks a workspace, detects the stacks and dependency manifests in use, and
@@ -12,6 +16,134 @@ online scan flow — auth-status handshake, batch submission with a bounded work
 pool, polling to a terminal state, progress on stderr, the `>5`-batch `--yes`
 guard, and the consolidated report with the `--fail-on` gate — in `terminal`,
 `markdown`, `json` and `sarif` formats — are implemented.
+
+## Overview
+
+Red Alert Bot analyses code for application-security issues. The CLI is the
+local half of that flow: it prepares what to send and renders what comes back,
+and it keeps no state of its own beyond the API key you choose to store.
+
+- **Local scanning:** walks a workspace or a git diff, applying `.gitignore`,
+  `.redalertignore` and a built-in sensitive-file blocklist.
+- **Offline preparation:** detects stacks and dependency manifests, slices the
+  source into cohesive analysis batches, and can print that plan without any
+  network request (`--dry-run`).
+- **Online analysis:** submits batches to the Red Alert Bot API through a bounded
+  worker pool, polls each analysis to a terminal state, and consolidates the
+  findings and dependency (SCA) results into one report.
+- **CI-friendly output:** terminal, Markdown, JSON and SARIF v2.1.0 reports, and
+  a `--fail-on` severity gate with a dedicated exit code.
+
+## Architecture
+
+`redalert` is a stateless, zero-retention client. Each `scan` runs as a single
+pipeline and then exits:
+
+```text
+workspace / git diff
+  └─► scanner   walk files, apply ignore rules and the sensitive blocklist,
+                detect stacks and manifests
+  └─► slicer    extract imports and symbols (Tree-sitter), resolve in-repo
+                imports, pack cohesive batches under the payload budget
+  └─► client    authenticate, submit batches (bounded concurrency, Retry-After
+                aware), poll to terminal state
+  └─► report    deduplicate by fingerprint, merge code and SCA findings,
+                render the report, apply the --fail-on gate
+```
+
+Guarantees that follow from this design:
+
+- Source code is read from disk only to build batches and is sent only to the
+  Red Alert Bot API. It is not written to any local file or log, including under
+  `--verbose`.
+- Sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+  `id_rsa*`, `id_ed25519*`, `*.credentials`) are never opened.
+- The only local state is the optional configuration file
+  `~/.redalert/config.yaml`, written with mode `0600`.
+- The API endpoint must use HTTPS. Plain HTTP is accepted only for `localhost`
+  and `127.0.0.1`, for local testing.
+
+## Installation
+
+Pick one channel. Every release is published with a `checksums.txt` file
+containing SHA-256 digests of its archives.
+
+### Install script (Linux and macOS)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/redalertbotai/cli/main/scripts/install.sh | sh
+```
+
+The script detects your OS and architecture, downloads the matching archive
+and `checksums.txt`, verifies the digest, and only then installs the binary. It
+installs to `INSTALL_DIR` when set, otherwise to `~/.local/bin`. Set `VERSION`
+to pin a release; the default is the latest one.
+
+### Install script (Windows PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/redalertbotai/cli/main/scripts/install.ps1 | iex
+```
+
+The script downloads the Windows archive and `checksums.txt`, compares the
+SHA-256 hash with `Get-FileHash`, and aborts on any mismatch. It installs to
+`%LOCALAPPDATA%\Programs\redalert\bin` and adds that directory to your user
+`PATH` when it is missing.
+
+### GitHub Releases
+
+Download the archive for your platform from the
+[Releases page](https://github.com/redalertbotai/cli/releases),
+check it against `checksums.txt`, extract it and put `redalert` on your `PATH`.
+Archives include the `LICENSE` and this `README.md`.
+
+### Docker (GHCR)
+
+The image is published to GitHub Container Registry. It runs `redalert` as a
+non-root user with the workspace at `/workspace`:
+
+```sh
+docker run --rm -v "$PWD:/workspace" \
+  -e REDALERT_API_KEY \
+  ghcr.io/redalertbotai/cli:latest scan --dry-run
+```
+
+Pass the API key through the environment (`-e REDALERT_API_KEY`) rather than as
+a command-line flag. The image is based on Debian (glibc); Alpine-based images
+are not supported.
+
+### Go toolchain
+
+```sh
+go install github.com/redalertbotai/cli/cmd/redalert@latest
+```
+
+This requires Go 1.23+ and `CGO_ENABLED=1` with a C toolchain, because the AST
+parser links Tree-sitter. Binaries built this way report the `dev` version (see
+[Version](#version)).
+
+## Quick start
+
+```sh
+# 1. Store your API key (hidden prompt; the key is written with mode 0600).
+redalert auth login
+
+# 2. Confirm the key source without contacting the network.
+redalert auth status --offline
+
+# 3. Inspect what would be scanned, offline.
+redalert scan --dry-run
+
+# 4. Run the scan. Fails with exit code 2 on high or critical findings.
+redalert scan --fail-on high
+
+# 5. Write a SARIF report for code-scanning tools.
+redalert scan --format sarif --out redalert.sarif
+```
+
+Use `--yes` in CI to skip the confirmation prompt that appears when a plan has
+more than 5 batches. A non-interactive run without `--yes` fails before
+submitting anything in that case.
 
 ## Requirements
 
@@ -69,9 +201,11 @@ errors only). If both are set, `--verbose` takes precedence.
 |---------|---------|
 | `redalert auth login [--api-key <key>] [--api-url <url>]` | Store the API key in `~/.redalert/config.yaml` (mode `0600`). Without `--api-key`, a hidden terminal prompt asks for it. |
 | `redalert auth logout` | Remove the stored API key from the config file. |
-| `redalert auth status` | Show whether a key is configured and its source: flag, env, file or none. |
+| `redalert auth status` | Check the key against the API (`GET /v1/cli/auth/status`) and show tenant, plan, quota and the maximum payload size. |
+| `redalert auth status --offline` | Skip the network call and only report whether a key is configured and its source: flag, env, file or none. |
 
-No `auth` subcommand contacts the network. The config directory can be moved
+`auth login` and `auth logout` never contact the network; `auth status` does
+unless `--offline` is given. The config directory can be moved
 with `REDALERT_HOME`. The `REDALERT_API_KEY` environment variable takes
 precedence over the stored key; prefer it or the hidden prompt over
 `--api-key` so the key does not end up in shell history.
@@ -187,10 +321,97 @@ Unreleased builds default to `dev`, `none` and `unknown`.
 
 ## Environment variables
 
-| Variable | Purpose |
-|----------|---------|
-| `REDALERT_API_KEY` | API key; overrides the key stored by `auth login`. |
-| `REDALERT_HOME` | Alternative configuration directory (default `~/.redalert`). |
+Precedence for each setting is: command-line flag, then environment variable,
+then the configuration file, then the built-in default.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `REDALERT_API_KEY` | — | API key. Overrides the key stored by `auth login`. Never written to disk by the CLI. |
+| `REDALERT_API_URL` | `https://api.redalertbot.ai` | API base URL. HTTPS only, except `localhost` and `127.0.0.1`. |
+| `REDALERT_HOME` | `~/.redalert` | Alternative configuration directory. Useful for isolating tests and CI runners. |
+| `REDALERT_LLM_BASE_URL` | — | BYOK: base URL of your LLM endpoint. Same as `--llm-base-url`. |
+| `REDALERT_LLM_API_KEY` | — | BYOK: API key for your LLM endpoint. Same as `--llm-api-key`. Held in memory only. |
+| `REDALERT_LLM_MODEL` | — | BYOK: model name. Same as `--llm-model`. |
+
+Global flags, available on every command:
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--verbose` | `false` | Debug logs on stderr. Secrets and source snippets stay redacted. |
+| `--quiet` | `false` | Only warnings and errors on stderr. If both are set, `--verbose` wins. |
+
+## Bring your own LLM (BYOK)
+
+By default, analysis runs on the Red Alert Bot backend. You can instead direct
+the analysis to your own LLM endpoint:
+
+```sh
+redalert scan \
+  --llm-base-url <your-llm-base-url> \
+  --llm-model my-model \
+  --llm-api-key "$MY_LLM_KEY" \
+  --fail-on high --yes
+```
+
+The same values can come from `REDALERT_LLM_BASE_URL`, `REDALERT_LLM_API_KEY`
+and `REDALERT_LLM_MODEL`. Flags take precedence over the environment.
+
+- **All or none:** the three values must be provided together. A partial
+  configuration fails before any file is read or any request is made.
+- **Ephemeral:** the LLM API key is kept in process memory for the single
+  invocation. It is never written to `~/.redalert/config.yaml`, never printed,
+  and never logged. `auth login` does not accept LLM settings.
+- **Rejections stop the run:** if the API rejects the override
+  (`LLM_OVERRIDE_REJECTED`), the command exits with code `1` without retrying.
+- Prefer the environment variable over `--llm-api-key` so the key does not end
+  up in shell history.
+
+## Excluding files with `.redalertignore`
+
+The scanner reads `.gitignore` and `.redalertignore` files from the workspace
+and skips matching paths. Use `.redalertignore` for paths that are tracked by
+git but should not be sent for analysis, such as generated code or vendored
+fixtures:
+
+```text
+# .redalertignore
+vendor/
+**/generated/
+*.min.js
+```
+
+The sensitive-file blocklist is applied in addition to these rules and cannot
+be disabled. Check the `--dry-run` output to confirm the scope before a scan.
+
+## SARIF Viewer integration
+
+The `sarif` format produces a SARIF v2.1.0 log that VS Code can display inline:
+
+1. Generate the report:
+
+   ```sh
+   redalert scan --format sarif --out redalert.sarif --fail-on none --yes
+   ```
+
+   `--out` creates the file with mode `0600`, and stdout stays empty.
+2. Install the **SARIF Viewer** extension (`MS-SarifVSCode.sarif-viewer`) in
+   VS Code.
+3. Open `redalert.sarif` from the Explorer or run **SARIF: Open SARIF file** from
+   the command palette. Findings appear in the Problems panel and link to the
+   affected lines.
+
+The same file can be uploaded to any code-scanning service that accepts SARIF
+v2.1.0.
+
+## License
+
+Red Alert Bot CLI is released under the [MIT License](LICENSE).
+
+## Contributing and security
+
+- Report vulnerabilities through the process in [SECURITY.md](SECURITY.md).
+- Contribution guidelines are in [CONTRIBUTING.md](CONTRIBUTING.md). Release
+  history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Known limitations
 

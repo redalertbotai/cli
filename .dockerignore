@@ -1,0 +1,42 @@
+# Build context exclusions for the redalert image.
+# The image only needs go.mod, go.sum, cmd/ and internal/ to compile.
+
+# VCS and editor metadata
+.git
+.github
+.gitignore
+.dockerignore
+.vscode
+.idea
+
+# Internal tooling, product docs and agent/Kilo configuration (never shipped)
+docs
+.agents
+.kilo
+kilo.json
+execucao.md
+*.md
+
+# Build output and release artifacts
+bin
+dist
+
+# E2E harness (runs outside the image build)
+scripts/e2e
+
+# Sensitive local files: never send them to the Docker daemon
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.credentials
+
+# Test artifacts and coverage output
+*.test
+*.out
+coverage.*
+*.coverprofile
