@@ -1,0 +1,273 @@
+name: Release
+
+# Release pipeline for redalert.
+#
+# Architecture decision: binaries are compiled natively on each target runner
+# (go-tree-sitter links Tree-sitter via CGO, so cross-compilation is not used).
+# The release job collects the five binaries, packages the archives manually
+# (tar.gz for linux/darwin, zip for windows), generates checksums.txt (SHA-256)
+# and publishes through softprops/action-gh-release.
+#
+# GoReleaser (.goreleaser.yaml) is kept for local snapshot builds only and is
+# intentionally NOT part of this publication path.
+#
+# Never runs on push to main: triggers are version tags and workflow_dispatch.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build artifacts without publishing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: "1"
+  GO_VERSION: "1.23"
+
+jobs:
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            os: ubuntu-latest
+          - goos: linux
+            goarch: arm64
+            os: ubuntu-24.04-arm
+          - goos: darwin
+            goarch: arm64
+            os: macos-14
+          - goos: darwin
+            goarch: amd64
+            os: macos-15-intel
+          - goos: windows
+            goarch: amd64
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Resolve version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v="0.0.0-dryrun"
+          fi
+          echo "value=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Build native binary
+        run: |
+          mkdir -p staging
+          go build -trimpath \
+            -ldflags "-X github.com/redalertbotai/cli/internal/cli.Version=${{ steps.version.outputs.value }} -X github.com/redalertbotai/cli/internal/cli.Commit=${{ github.sha }} -X github.com/redalertbotai/cli/internal/cli.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -o "staging/redalert${{ matrix.goos == 'windows' && '.exe' || '' }}" \
+            ./cmd/redalert
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: redalert_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: staging/redalert${{ matrix.goos == 'windows' && '.exe' || '' }}
+          if-no-files-found: error
+
+  e2e:
+    name: E2E (linux)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Start mock API
+        run: docker compose -f scripts/e2e/docker-compose.e2e.yml up -d --wait
+
+      - name: Run E2E suite
+        run: CI=true bash scripts/e2e/run-e2e.sh
+
+      - name: Stop mock API
+        if: always()
+        run: docker compose -f scripts/e2e/docker-compose.e2e.yml down -v
+
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    needs: [build, e2e]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Resolve version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v="0.0.0-dryrun"
+          fi
+          echo "value=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Package archives and checksums
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          if ! command -v zip >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zip
+          fi
+
+          ROOT="$PWD"
+          rm -rf staging dist
+          mkdir -p staging dist
+          shopt -s nullglob
+
+          for dir in artifacts/redalert_*/; do
+            dir="${dir%/}"
+            base="$(basename "$dir")"       # redalert_<goos>_<goarch>
+            target="${base#redalert_}"      # <goos>_<goarch>
+            goos="${target%%_*}"
+            goarch="${target#*_}"
+            pkg="redalert_${VERSION}_${goos}_${goarch}"
+            stage="staging/${pkg}"
+            mkdir -p "$stage"
+
+            if [ "$goos" = "windows" ]; then
+              cp "$dir/redalert.exe" "$stage/redalert.exe"
+            else
+              cp "$dir/redalert" "$stage/redalert"
+              chmod 0755 "$stage/redalert"
+            fi
+            cp LICENSE README.md "$stage/"
+
+            if [ "$goos" = "windows" ]; then
+              (cd "$stage" && zip -r -q "$ROOT/dist/${pkg}.zip" .)
+            else
+              tar -czf "dist/${pkg}.tar.gz" -C "$stage" .
+            fi
+          done
+
+          archives=$(find dist -maxdepth 1 -name 'redalert_*' | wc -l | tr -d ' ')
+          if [ "$archives" -ne 5 ]; then
+            echo "expected 5 archives, found $archives" >&2
+            exit 1
+          fi
+
+          (cd dist && sha256sum redalert_*.tar.gz redalert_*.zip > checksums.txt)
+          ls -la dist
+
+      - name: Upload dist for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' && inputs.dry_run != true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  docker:
+    name: Docker image (GHCR)
+    runs-on: ubuntu-latest
+    needs: release
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true && !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-alpha') }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          echo "value=$v" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ steps.version.outputs.value }}
+            COMMIT=${{ github.sha }}
+            DATE=${{ steps.version.outputs.date }}
+          tags: |
+            ghcr.io/redalertbotai/cli:${{ steps.version.outputs.value }}
+            ghcr.io/redalertbotai/cli:latest
+
+  # Floating major tag `v1`. It depends on `docker` (which depends on `release`)
+  # so that `v1` only moves once the release is fully published: GitHub binaries
+  # AND the GHCR image. Requires a Ruleset bypass for `github-actions[bot]` on
+  # tags `v*` (including `v1` itself), otherwise the force-push is rejected.
+  tag-v1:
+    name: Move tag v1
+    runs-on: ubuntu-latest
+    needs: [docker]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true && !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-alpha') }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Move v1 tag
+        run: |
+          git tag -f v1 "$GITHUB_SHA"
+          git push -f origin v1

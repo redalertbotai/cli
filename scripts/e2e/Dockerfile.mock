@@ -1,0 +1,14 @@
+# Build context: scripts/e2e/mockapi
+FROM golang:1.23-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/mockapi .
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/mockapi /usr/local/bin/mockapi
+# The container binds all interfaces so Docker can publish the port; the
+# compose file restricts the published port to 127.0.0.1 on the host.
+ENV MOCK_ADDR=0.0.0.0:18080
+EXPOSE 18080
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/mockapi"]

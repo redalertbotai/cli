@@ -1,0 +1,1 @@
+placeholder: excluded from the root scan by the anchored /root-only.txt rule.

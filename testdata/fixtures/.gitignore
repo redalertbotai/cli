@@ -1,0 +1,17 @@
+# Fixture .gitignore: exercises comments, blank lines, negation (!),
+# anchored (/prefix), directory-only (dir/), single-character (?),
+# single-segment (*) and globstar (**) patterns.
+
+# Excluded by the matchers. Files matching these patterns are versioned only
+# where a negation below re-includes them (see README.md).
+*.gen.go
+!keep.gen.go
+/root-only.tmp
+generated/
+scratch?.txt
+**/cache/**
+
+# Re-include the env files so git versions them. The scanner's sensitive
+# blocklist still excludes them unconditionally, regardless of ignore rules.
+!.env
+!.env.*

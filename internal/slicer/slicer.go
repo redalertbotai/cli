@@ -1,0 +1,179 @@
+// Package slicer is the stable facade over the AST slicing pipeline. It turns a
+// domain.ScanResult into a deterministic domain.BatchPlan by running three
+// stages in order: per-file extraction (slicer/ast), import graph construction
+// (slicer/graph) and budgeted batch packing (slicer/packer).
+//
+// This package is the only one that touches the filesystem on behalf of the
+// pipeline: it reads root/tsconfig.json to load TypeScript path aliases. All
+// other inputs are taken from the in-memory ScanResult. No network access
+// happens here. Parsing is sequential and honours ctx between files.
+//
+// The exported surface (PackOptions, Build, PackBatches, Slice) is the entry
+// point for the CLI dry-run and for the submission phase; internal subpackages
+// are not meant to be imported directly by callers outside this module area.
+package slicer
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/redalertbotai/cli/internal/domain"
+	"github.com/redalertbotai/cli/internal/slicer/ast"
+	"github.com/redalertbotai/cli/internal/slicer/graph"
+	"github.com/redalertbotai/cli/internal/slicer/packer"
+)
+
+// PackOptions configures a slicing run.
+//
+// MaxPayloadChars is the per-batch character budget; values <= 0 select
+// packer.DefaultMaxPayloadChars. Parser extracts role and import hints per
+// file; nil selects the Tree-sitter backed parser in slicer/ast. Logger receives
+// high-level diagnostics only (counts and timings) and never file content; nil
+// discards logs. Root is the workspace directory used to locate tsconfig.json;
+// an empty Root skips alias loading and the fallback "@/*" -> "./src/*" applies.
+type PackOptions struct {
+	MaxPayloadChars int
+	Parser          domain.Parser
+	Logger          *slog.Logger
+	Root            string
+}
+
+// Sliced is the intermediate result of Build: the import graph plus the inputs
+// the packer needs to emit content-bearing batches. It is immutable after Build
+// returns and can be packed more than once with different budgets.
+type Sliced struct {
+	graph *graph.Graph
+	files []domain.SourceFile
+	metas map[string]domain.FileMetadata
+}
+
+// astParser adapts the Tree-sitter extractor to domain.Parser.
+type astParser struct{}
+
+func (astParser) Extract(rel string, content []byte) (domain.FileMetadata, error) {
+	return ast.Extract(rel, content)
+}
+
+// Build extracts metadata for every source file in res, resolves the import
+// graph and returns it as a Sliced value. Extraction errors for individual
+// files are not fatal: the file is kept as a shared leaf and a warning is
+// logged with its path only. Cancellation is observed between files.
+func Build(ctx context.Context, res domain.ScanResult, opts PackOptions) (Sliced, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	logger := loggerOrDiscard(opts.Logger)
+	parser := opts.Parser
+	if parser == nil {
+		parser = astParser{}
+	}
+
+	start := time.Now()
+	metas := make(map[string]domain.FileMetadata, len(res.Files))
+	for _, f := range res.Files {
+		if err := ctx.Err(); err != nil {
+			return Sliced{}, fmt.Errorf("slice workspace: %w", err)
+		}
+		meta, err := parser.Extract(f.Path, f.Content)
+		if err != nil {
+			logger.Warn("file extraction failed; using shared fallback", "path", f.Path, "language", f.Language)
+			meta = domain.FileMetadata{Role: domain.RoleShared}
+		}
+		metas[f.Path] = meta
+	}
+	parseMS := time.Since(start).Milliseconds()
+
+	opt, err := resolveGraphOptions(opts.Root, res.Manifests)
+	if err != nil {
+		return Sliced{}, fmt.Errorf("resolve repository options: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return Sliced{}, fmt.Errorf("slice workspace: %w", err)
+	}
+
+	g := graph.Build(res.Files, metas, opt)
+	logger.Debug("slicer graph built",
+		"files", len(g.Paths()),
+		"parse_ms", parseMS,
+	)
+	return Sliced{graph: g, files: res.Files, metas: metas}, nil
+}
+
+// PackBatches packs an already built Sliced graph into budgeted batches. It is
+// deterministic for identical inputs. Files or manifests whose cost alone
+// exceeds the budget are listed in Skipped with domain.SkipReasonBatchBudget
+// and a warning is logged with their paths only.
+func PackBatches(sl Sliced, manifests []domain.ManifestFile, opts PackOptions) (domain.BatchPlan, error) {
+	if sl.graph == nil {
+		return domain.BatchPlan{}, fmt.Errorf("pack batches: sliced graph is not built")
+	}
+	logger := loggerOrDiscard(opts.Logger)
+	budget := opts.MaxPayloadChars
+	if budget <= 0 {
+		budget = packer.DefaultMaxPayloadChars
+	}
+
+	start := time.Now()
+	plan, err := packer.PackBatches(sl.graph, sl.files, sl.metas, manifests, packer.Options{MaxPayloadChars: budget})
+	if err != nil {
+		return domain.BatchPlan{}, fmt.Errorf("pack batches: %w", err)
+	}
+	for _, s := range plan.Skipped {
+		logger.Warn("file skipped by batch budget", "path", s.Path, "reason", string(s.Reason))
+	}
+	logger.Debug("slicer batches packed",
+		"batches", len(plan.Batches),
+		"chars", plan.TotalChars,
+		"skipped", len(plan.Skipped),
+		"pack_ms", time.Since(start).Milliseconds(),
+	)
+	return plan, nil
+}
+
+// Slice runs the full pipeline: Build followed by PackBatches. It returns the
+// deterministic batch plan for res under opts.
+func Slice(ctx context.Context, res domain.ScanResult, opts PackOptions) (domain.BatchPlan, error) {
+	sl, err := Build(ctx, res, opts)
+	if err != nil {
+		return domain.BatchPlan{}, err
+	}
+	return PackBatches(sl, res.Manifests, opts)
+}
+
+// resolveGraphOptions derives repository-level resolution inputs. The Go module
+// path comes from the go.mod manifest already held in memory. TypeScript aliases
+// come from root/tsconfig.json when a root is given and the file exists; a
+// missing tsconfig is not an error and falls back to the default alias map.
+func resolveGraphOptions(root string, manifests []domain.ManifestFile) (graph.Options, error) {
+	var opt graph.Options
+	for _, m := range manifests {
+		if filepath.ToSlash(m.Path) == "go.mod" {
+			opt.GoModule = graph.ParseGoModule(m.Content)
+			break
+		}
+	}
+	if root == "" {
+		return opt, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "tsconfig.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return opt, nil
+		}
+		return graph.Options{}, fmt.Errorf("read tsconfig.json: %w", err)
+	}
+	opt.BaseURL, opt.Paths = ast.LoadTSAliases(raw)
+	return opt, nil
+}
+
+func loggerOrDiscard(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}

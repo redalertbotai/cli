@@ -1,0 +1,75 @@
+# GoReleaser v2 configuration for the redalert CLI.
+# Local validation: `goreleaser check`
+# Local snapshot (never publishes): `goreleaser release --snapshot --clean --skip=publish`
+version: 2
+
+project_name: red-alert-bot-cli
+
+builds:
+  - id: redalert
+    main: ./cmd/redalert
+    binary: redalert
+    # go-tree-sitter links Tree-sitter via cgo; cross-compilation is not supported,
+    # so each target must be built on its native runner (see release.yml matrix).
+    env:
+      - CGO_ENABLED=1
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    # Restrict the 3x2 matrix to the five supported targets:
+    # linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64.
+    ignore:
+      - goos: windows
+        goarch: arm64
+    ldflags:
+      - -X github.com/redalertbotai/cli/internal/cli.Version={{.Version}}
+      - -X github.com/redalertbotai/cli/internal/cli.Commit={{.ShortCommit}}
+      - -X github.com/redalertbotai/cli/internal/cli.Date={{.Date}}
+
+archives:
+  - id: redalert
+    ids:
+      - redalert
+    name_template: "redalert_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  use: git
+  filters:
+    exclude:
+      - "^Merge "
+      - "^chore(\\(.*\\))?!?: release"
+      - "-rc"
+      - "-alpha"
+  groups:
+    - title: Features
+      regexp: '^feat(\(.*\))?!?:'
+      order: 0
+    - title: Fixes
+      regexp: '^fix(\(.*\))?!?:'
+      order: 1
+    - title: Security
+      regexp: '^security(\(.*\))?!?:'
+      order: 2
+    - title: Documentation
+      regexp: '^docs(\(.*\))?!?:'
+      order: 3
+    - title: Others
+      order: 999
