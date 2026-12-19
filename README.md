@@ -77,7 +77,9 @@ curl -fsSL https://raw.githubusercontent.com/redalertbotai/cli/main/scripts/inst
 The script detects your OS and architecture, downloads the matching archive
 and `checksums.txt`, verifies the digest, and only then installs the binary. It
 installs to `INSTALL_DIR` when set, otherwise to `~/.local/bin`. Set `VERSION`
-to pin a release; the default is the latest one.
+to pin a release; the default is the latest one. If the destination is not on
+your `PATH`, the script prints the exact `export PATH` line and the shell
+configuration file to add it to.
 
 ### Install script (Windows PowerShell)
 

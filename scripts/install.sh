@@ -176,5 +176,38 @@ printf 'Installed redalert %s to %s/redalert\n' "$VERSION" "$INSTALL_DIR"
 
 case ":${PATH}:" in
 *":${INSTALL_DIR}:"*) ;;
-*) warn "${INSTALL_DIR} is not in your PATH; add it to run 'redalert' directly" ;;
+*)
+	shell_name=$(basename "${SHELL:-sh}")
+	rc_file=""
+	fish_shell=0
+	if [ -n "${HOME:-}" ]; then
+		case "$shell_name" in
+		zsh) rc_file="${HOME}/.zshrc" ;;
+		bash)
+			if [ -f "${HOME}/.bashrc" ]; then
+				rc_file="${HOME}/.bashrc"
+			else
+				rc_file="${HOME}/.bash_profile"
+			fi
+			;;
+		fish) fish_shell=1 ;;
+		*) rc_file="${HOME}/.profile" ;;
+		esac
+	fi
+
+	export_line="export PATH=\"${INSTALL_DIR}:\$PATH\""
+
+	warn "${INSTALL_DIR} is not in your PATH, so 'redalert' cannot be run yet."
+	printf '\nAdd it for this terminal:\n  %s\n' "$export_line" >&2
+	if [ "$fish_shell" -eq 1 ]; then
+		printf '\nMake it permanent by running once:\n  fish_add_path %s\n' "$INSTALL_DIR" >&2
+	elif [ -n "$rc_file" ] && grep -qF "$INSTALL_DIR" "$rc_file" 2>/dev/null; then
+		printf '\n%s already references %s; open a new terminal to pick it up.\n' "$rc_file" "$INSTALL_DIR" >&2
+	elif [ -n "$rc_file" ]; then
+		printf '\nMake it permanent by adding that line to %s:\n  echo %s >> %s\n' \
+			"$rc_file" "'${export_line}'" "$rc_file" >&2
+	fi
+	printf '\nThen verify with:\n  redalert --help\n' >&2
+	printf '\nAlternatively, install into a directory that is already on your PATH:\n  sudo INSTALL_DIR=/usr/local/bin sh install.sh\n' >&2
+	;;
 esac

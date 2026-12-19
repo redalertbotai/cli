@@ -102,7 +102,14 @@ else
 	fail "valid checksum install failed (exit ${RC}); log: $(cat "$LOG")"
 fi
 
-# Case 2: tampered archive (checksum mismatch) -> aborts, INSTALL_DIR stays empty.
+# Case 2: INSTALL_DIR outside PATH -> the log explains how to enable the CLI.
+if grep -qF 'export PATH="' "$LOG" && grep -qF 'redalert --help' "$LOG"; then
+	pass "install outside PATH prints the export line and a verification step"
+else
+	fail "outside-PATH guidance missing; log: $(cat "$LOG")"
+fi
+
+# Case 3: tampered archive (checksum mismatch) -> aborts, INSTALL_DIR stays empty.
 make_fixture bad-fixture 1 good
 BAD_INSTALL="${WORK}/install-bad"
 mkdir -p "$BAD_INSTALL"
@@ -113,7 +120,7 @@ else
 	fail "checksum mismatch case: exit ${RC}, INSTALL_DIR contents: [$(ls -A "$BAD_INSTALL")]; log: $(cat "$LOG")"
 fi
 
-# Case 3: archive missing from checksums.txt -> aborts, INSTALL_DIR stays empty.
+# Case 4: archive missing from checksums.txt -> aborts, INSTALL_DIR stays empty.
 make_fixture unlisted-fixture 0 missing
 UNLISTED_INSTALL="${WORK}/install-unlisted"
 mkdir -p "$UNLISTED_INSTALL"
