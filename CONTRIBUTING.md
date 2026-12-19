@@ -92,6 +92,22 @@ Open issues and pull requests on the
 - Do not include secrets, real source code, or generated local output such as
   `bin/` or `e2e-report.md`.
 
+### Merge policy
+
+`main` is the only long-lived branch; there is no separate integration branch.
+The repository ruleset on `main` enforces:
+
+- Changes land through a pull request; direct pushes are rejected.
+- The pull request branch is up to date with `main` and the `Build`, `Test`,
+  `Vet` and `Lint` checks are green.
+- **Squash merge only**, with linear history. One pull request becomes one
+  commit on `main`.
+
+Because the squash rewrites history, a branch that is squash-merged into
+another branch and then promoted loses its shared ancestry. This is why there is
+no `develop` branch: cut every branch from `main`, and promote nothing. Version
+tags are created on the squashed commit in `main`, never on a side branch.
+
 ## Local E2E
 
 The end-to-end suite exercises the compiled binary against a local mock of the
