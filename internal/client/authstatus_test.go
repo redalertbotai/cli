@@ -33,9 +33,54 @@ func TestCheckAuthStatusOK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckAuthStatus: %v", err)
 	}
-	want := domain.AuthStatus{Valid: true, TenantSlug: "acme", Plan: "pro", QuotaRemaining: 42, MaxPayloadChars: 500000}
+	want := domain.AuthStatus{Valid: true, TenantSlug: "acme", Plan: "pro", QuotaRemaining: 42, QuotaKnown: true, MaxPayloadChars: 500000}
 	if got != want {
 		t.Fatalf("AuthStatus = %+v, want %+v", got, want)
+	}
+}
+
+func TestCheckAuthStatusQuotaPresence(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantQuota int64
+		wantKnown bool
+	}{
+		{
+			name:      "present positive",
+			body:      `{"valid":true,"tenantSlug":"acme","plan":"pro","quotaRemaining":42,"maxPayloadChars":500000}`,
+			wantQuota: 42,
+			wantKnown: true,
+		},
+		{
+			name:      "absent is unknown",
+			body:      `{"valid":true,"tenantSlug":"acme","plan":"unlimited","maxPayloadChars":500000}`,
+			wantQuota: 0,
+			wantKnown: false,
+		},
+		{
+			name:      "explicit zero is known",
+			body:      `{"valid":true,"tenantSlug":"acme","plan":"TRIAL","quotaRemaining":0,"maxPayloadChars":500000}`,
+			wantQuota: 0,
+			wantKnown: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, done := newAuthTestClient(t, http.StatusOK, tt.body)
+			defer done()
+
+			got, err := c.CheckAuthStatus(context.Background())
+			if err != nil {
+				t.Fatalf("CheckAuthStatus: %v", err)
+			}
+			if got.QuotaKnown != tt.wantKnown {
+				t.Fatalf("QuotaKnown = %v, want %v", got.QuotaKnown, tt.wantKnown)
+			}
+			if got.QuotaRemaining != tt.wantQuota {
+				t.Fatalf("QuotaRemaining = %d, want %d", got.QuotaRemaining, tt.wantQuota)
+			}
+		})
 	}
 }
 

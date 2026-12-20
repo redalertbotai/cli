@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/redalertbotai/cli/internal/domain"
 )
@@ -194,3 +195,44 @@ func settledGoroutines() int {
 }
 
 var _ = json.Valid
+
+// TestRunBatchesUsesUpdatedConcurrency proves that a copy returned by
+// WithConcurrency(1) limits the worker pool, while the original keeps its own
+// limit. The server holds each POST briefly so overlapping submissions would be
+// observed if the limit were ignored.
+func TestRunBatchesUsesUpdatedConcurrency(t *testing.T) {
+	var inFlight, maxInFlight atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				old := maxInFlight.Load()
+				if cur <= old || maxInFlight.CompareAndSwap(old, cur) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"analysisUuid":"u-1","status":"QUEUED","statusUrl":"x","replayed":false,"pollAfterMs":1000}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"analysisUuid":"done","status":"COMPLETED","resultAvailable":true,"durationMs":5,"items":[]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	clk := newFakeClock()
+	original := newTimedClient(t, srv.URL, srv.Client(), clk, &fakeSleeper{clock: clk}, Options{Concurrency: 3})
+	limited := original.WithConcurrency(1)
+
+	if _, err := limited.RunBatches(context.Background(), batchesWithIndexes(1, 2, 3, 4), testMeta(), nil); err != nil {
+		t.Fatalf("RunBatches() error = %v", err)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("max in-flight submissions = %d, want 1 with WithConcurrency(1)", got)
+	}
+	if original.opts.Concurrency != 3 {
+		t.Fatalf("original Concurrency = %d, want 3", original.opts.Concurrency)
+	}
+}

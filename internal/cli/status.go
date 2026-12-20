@@ -102,7 +102,11 @@ func printOnlineAuthStatus(cmd *cobra.Command, deps authDeps, resolved config.Re
 	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "Tenant: %s\n", status.TenantSlug)
 	fmt.Fprintf(out, "Plan: %s\n", status.Plan)
-	fmt.Fprintf(out, "Quota remaining: %d\n", status.QuotaRemaining)
+	if status.QuotaKnown {
+		fmt.Fprintf(out, "Quota remaining: %d\n", status.QuotaRemaining)
+	} else {
+		fmt.Fprintln(out, "Quota remaining: unknown")
+	}
 	fmt.Fprintf(out, "Max payload chars: %d\n", status.MaxPayloadChars)
 	return nil
 }

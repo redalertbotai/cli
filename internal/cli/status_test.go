@@ -132,6 +132,24 @@ func TestStatusOnlinePrintsTenantSummaryWithoutKey(t *testing.T) {
 	assertStatusNoSecret(t, run, testKey)
 }
 
+func TestStatusOnlinePrintsQuotaUnknownWhenAbsent(t *testing.T) {
+	srv, _ := newStatusServer(t, http.StatusOK,
+		`{"valid":true,"tenantSlug":"acme","plan":"unlimited","maxPayloadChars":500000}`)
+	env := statusEnv(t, srv.URL)
+
+	run := runStatusCmd(t, env)
+	if run.err != nil {
+		t.Fatalf("status (online, no quota): %v\nstderr: %s", run.err, run.stderr)
+	}
+	if !strings.Contains(run.stdout, "Quota remaining: unknown\n") {
+		t.Fatalf("stdout missing unknown quota line:\n%s", run.stdout)
+	}
+	if strings.Contains(run.stdout, "Quota remaining: 0") {
+		t.Fatalf("absent quota printed as zero:\n%s", run.stdout)
+	}
+	assertStatusNoSecret(t, run, testKey)
+}
+
 func TestStatusOfflineSkipsNetworkAndKeepsOfflineOutput(t *testing.T) {
 	srv, hits := newStatusServer(t, http.StatusOK,
 		`{"valid":true,"tenantSlug":"acme","plan":"pro","quotaRemaining":42,"maxPayloadChars":500000}`)

@@ -94,10 +94,17 @@ func (c *Client) RunBatches(ctx context.Context, batches []domain.AnalysisBatch,
 // runBatch submits one batch and polls it to a terminal state. The returned
 // result has BatchIndex set to batch.Index.
 func (c *Client) runBatch(ctx context.Context, batch domain.AnalysisBatch, meta RequestMeta) (domain.BatchResult, error) {
+	// The payload is serialized, size-checked and compressed once here; every
+	// retry attempt reuses the same buffer.
+	payload, err := c.encodePayload(batch, meta)
+	if err != nil {
+		return domain.BatchResult{}, fmt.Errorf("submit: submit analysis batch %d: %w", batch.Index, err)
+	}
+
 	var ack domain.SubmissionAck
-	err := c.doWithRetry(ctx, func() error {
+	err = c.doWithRetry(ctx, func() error {
 		var submitErr error
-		ack, submitErr = c.Submit(ctx, batch, meta)
+		ack, submitErr = c.submitPrepared(ctx, batch.Index, payload)
 		return submitErr
 	})
 	if err != nil {

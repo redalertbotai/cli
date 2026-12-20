@@ -178,10 +178,19 @@ func Walk(ctx context.Context, fsys fs.FS, maxFileBytes int64) (domain.ScanResul
 			return nil
 		}
 		if d.IsDir() {
+			// Git metadata is never inventoried: skip it silently at any depth,
+			// before the matcher, so .gitignore/.redalertignore cannot re-include it.
+			if d.Name() == gitMetadataName {
+				return fs.SkipDir
+			}
 			if matcher.Match(p, true) {
 				result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonIgnored})
 				return fs.SkipDir
 			}
+			return nil
+		}
+		if d.Name() == gitMetadataName {
+			// Worktree or submodule where .git is a regular file.
 			return nil
 		}
 		if !d.Type().IsRegular() {
@@ -209,6 +218,11 @@ func Walk(ctx context.Context, fsys fs.FS, maxFileBytes int64) (domain.ScanResul
 // entries are dropped silently. Callers pass slash-separated paths relative to
 // the fsys root.
 func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int64, result *domain.ScanResult, stat func() (fs.FileInfo, bool, error)) error {
+	// Git metadata is ignored silently, before any read or classification. This
+	// also covers the diff/staged path (scanChanged), which bypasses Walk.
+	if hasGitSegment(p) {
+		return nil
+	}
 	if IsSensitive(p) {
 		result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonSensitive})
 		return nil
@@ -246,6 +260,21 @@ func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int6
 		})
 	}
 	return nil
+}
+
+// gitMetadataName is the name of the Git metadata entry (directory or worktree/
+// submodule pointer file) that is never inventoried.
+const gitMetadataName = ".git"
+
+// hasGitSegment reports whether any slash-separated segment of p is ".git",
+// at any depth.
+func hasGitSegment(p string) bool {
+	for _, segment := range strings.Split(p, "/") {
+		if segment == gitMetadataName {
+			return true
+		}
+	}
+	return false
 }
 
 // finalizeResult sorts every list by path and detects the stacks. It keeps

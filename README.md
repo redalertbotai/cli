@@ -147,6 +147,40 @@ Use `--yes` in CI to skip the confirmation prompt that appears when a plan has
 more than 5 batches. A non-interactive run without `--yes` fails before
 submitting anything in that case.
 
+## Online analysis
+
+Before any batch is submitted, `scan` calls `GET /v1/cli/auth/status` and
+applies these guards:
+
+- **`.git/` is always ignored.** The `.git` directory is skipped during the
+  walk, in any depth, for full, `--diff` and `--staged` scans. Its files are not
+  opened and do not appear in the *Skipped Files* section of the report. Other
+  defaults are not affected: `node_modules`, `target` and `.venv` are **not**
+  ignored by default; use `.redalertignore` for them.
+- **`TRIAL` plan.** If the plan is `TRIAL` and `--concurrency` was not set, the
+  concurrency is reduced to `1` and a warning is printed on stderr. If you set
+  `--concurrency` above `1` explicitly, the value is kept and a warning is
+  printed that it may trigger `429` responses.
+- **Quota check.** If `quotaRemaining` is known and lower than the number of
+  batches the scan needs, the command aborts with `insufficient quota` before
+  submitting any batch, so no quota is consumed partially. Exit code `1`.
+- **Gzip request compression.** Each batch payload of **1024 bytes or more** is
+  gzip-compressed in memory (`Content-Encoding: gzip`) before upload; smaller
+  payloads are sent as plain JSON. The compressed buffer is reused on retries.
+  `--max-payload-chars` is always measured on the **uncompressed** JSON, and a
+  batch still consumes one quota unit once accepted. Use `--no-compression` to
+  send plain JSON.
+- **Source handling.** Compression happens only in RAM. No `.gz` or other
+  temporary file is written to disk, source code is sent only to the Red Alert
+  Bot API, and nothing is retained locally after the run.
+
+### Operational note: `--no-compression`
+
+Until the Red Alert Bot API accepts `Content-Encoding: gzip` on every
+environment, homologation smoke tests should run with `--no-compression`, for
+example `redalert scan --no-compression --yes`. Use the default gzip path only
+after the target environment has been confirmed to accept it.
+
 ## Requirements
 
 - Go 1.23 or newer.
@@ -170,13 +204,15 @@ go build -ldflags "-X github.com/redalertbotai/cli/internal/cli.Version=1.0.0 \
   -o bin/redalert ./cmd/redalert
 ```
 
-## Test, vet and lint
+## Verification
 
-The test suite is fully offline: HTTP behaviour is exercised with
-`net/http/httptest` and fixtures under `testdata/`. Git-dependent tests skip
-when `git` is not installed.
+Run these checks from the repository root. The test suite is fully offline:
+HTTP behaviour is exercised with `net/http/httptest` and fixtures under
+`testdata/`. Git-dependent tests skip when `git` is not installed.
 
 ```sh
+CGO_ENABLED=1 go build -o bin/redalert ./cmd/redalert
+./bin/redalert scan --help        # must list --no-compression
 go test -race ./...
 go vet ./...
 golangci-lint run
@@ -233,7 +269,8 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--no-color` | `false` | Disable ANSI colors in terminal reports. The `NO_COLOR` environment variable has the same effect. Colors are also off when stdout is not a terminal and whenever `--out` is set. |
 | `--api-url` | unset | API base URL. HTTPS is required; plain HTTP is accepted only for `localhost` and `127.0.0.1`. |
 | `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch, counting file contents, manifests and a fixed per-item JSON overhead. The effective budget is the smaller of this value and the server-reported ceiling. Files that exceed the budget on their own are skipped with reason `batch_budget_exceeded`. Must be positive. |
-| `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`. |
+| `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`. On a `TRIAL` plan the default is reduced to `1` with a warning; an explicit value above `1` is kept but triggers a warning that it may be rate limited (HTTP `429`). |
+| `--no-compression` | `false` | Send analysis batches as plain JSON, without `Content-Encoding: gzip`. Useful for troubleshooting, and for staging smokes until the API accepts gzip (see [Operational note](#operational-note-no-compression)). |
 | `--poll-timeout` | `305s` | Maximum time to wait for each batch analysis to reach a terminal state. Must be positive. |
 | `--yes`, `-y` | `false` | Submit without the confirmation prompt. Without it, a plan with more than 5 batches requires an interactive terminal and an explicit confirmation; a non-interactive run fails before submitting anything. |
 | `--llm-base-url` | — | BYOK: base URL of your own LLM endpoint. |

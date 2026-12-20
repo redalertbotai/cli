@@ -37,14 +37,19 @@ type HTTPDoer interface {
 // spec: Concurrency 3, MaxRetries 3, MaxRetryWait 60s, PollTimeout 305s. A
 // zero or negative MaxRetries also selects the default; retries are never
 // disabled through this field.
+//
+// DisableCompression defaults to false, which means submission bodies of at
+// least 1024 bytes are gzip-compressed in memory. Setting it to true always
+// sends the plain JSON body.
 type Options struct {
-	HTTPDoer     HTTPDoer
-	Clock        domain.Clock
-	Sleeper      domain.Sleeper
-	MaxRetries   int
-	MaxRetryWait time.Duration
-	PollTimeout  time.Duration
-	Concurrency  int
+	HTTPDoer           HTTPDoer
+	Clock              domain.Clock
+	Sleeper            domain.Sleeper
+	MaxRetries         int
+	MaxRetryWait       time.Duration
+	PollTimeout        time.Duration
+	Concurrency        int
+	DisableCompression bool
 }
 
 // Client calls the Red Alert Bot API. Its API key is held in memory only and
@@ -77,6 +82,17 @@ func New(baseURL *url.URL, apiKey, userAgent string, opts Options) *Client {
 		c.err = fmt.Errorf("client: invalid API endpoint: %w", err)
 	}
 	return c
+}
+
+// WithConcurrency returns a shallow copy of c with the worker-pool limit set to
+// n. n <= 0 selects the default. The copy shares the HTTPDoer, Clock and Sleeper
+// with the original, and the original is never modified. Call it before
+// RunBatches: the copy is meant to be used for the batch run that follows the
+// auth handshake, not while another run is in progress.
+func (c *Client) WithConcurrency(n int) *Client {
+	clone := *c
+	clone.opts.Concurrency = effectiveConcurrency(n)
+	return &clone
 }
 
 // NewDoer returns the production *http.Client: HTTP/2 enabled, TLS 1.2 as the
@@ -168,8 +184,10 @@ func newDoer(concurrency int) *http.Client {
 // newRequest builds a request for path (relative to the base URL) with the
 // standard headers. Authorization is set here and nowhere else. A fresh
 // X-Request-Id is generated for every call. body is nil for requests without a
-// payload; a non-nil body is sent as application/json.
-func (c *Client) newRequest(ctx context.Context, method, path string, body []byte) (*http.Request, error) {
+// payload; a non-nil body is sent as application/json. contentEncoding is set
+// as the Content-Encoding header only when body is non-empty and the encoding
+// is non-empty (for example "gzip"); pass "" when the body is plain.
+func (c *Client) newRequest(ctx context.Context, method, path string, body []byte, contentEncoding string) (*http.Request, error) {
 	if c.err != nil {
 		return nil, c.err
 	}
@@ -201,6 +219,9 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body []byt
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+		if len(body) > 0 && contentEncoding != "" {
+			req.Header.Set("Content-Encoding", contentEncoding)
+		}
 	}
 	return req, nil
 }

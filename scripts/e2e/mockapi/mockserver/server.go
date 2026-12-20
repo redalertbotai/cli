@@ -5,8 +5,12 @@
 package mockserver
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"regexp"
@@ -23,15 +27,16 @@ const (
 )
 
 const (
-	defaultTimes        = 1
-	defaultRetryAfterMs = 1000
-	maxRetryAfterMs     = 60000
-	completedAfterPolls = 3
-	maxLogEntries       = 10000
-	maxBodyBytes        = 64 << 20
-	maxControlBytes     = 4 << 10
-	maxPathChars        = 256
-	reportedDurationMs  = 1200
+	defaultTimes         = 1
+	defaultRetryAfterMs  = 1000
+	maxRetryAfterMs      = 60000
+	completedAfterPolls  = 3
+	maxLogEntries        = 10000
+	maxBodyBytes         = 64 << 20
+	maxDecompressedBytes = 2_000_000
+	maxControlBytes      = 4 << 10
+	maxPathChars         = 256
+	reportedDurationMs   = 1200
 )
 
 var uuidPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,128}$`)
@@ -159,11 +164,52 @@ type acceptedResponse struct {
 	PollAfterMs  int    `json:"pollAfterMs"`
 }
 
+var errDecompressedTooLarge = errors.New("decompressed body exceeds limit")
+
+// readSubmitBody returns the decoded submission JSON. Gzip bodies are inflated
+// through a reader capped at maxDecompressedBytes, so an oversized or invalid
+// stream fails fast without buffering the whole expansion.
+func readSubmitBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	body := http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	switch r.Header.Get("Content-Encoding") {
+	case "":
+		return io.ReadAll(body)
+	case "gzip":
+		zr, err := gzip.NewReader(body)
+		if err != nil {
+			return nil, fmt.Errorf("open gzip stream: %w", err)
+		}
+		defer zr.Close()
+		limited := io.LimitReader(zr, maxDecompressedBytes+1)
+		raw, err := io.ReadAll(limited)
+		if err != nil {
+			return nil, fmt.Errorf("read gzip stream: %w", err)
+		}
+		if len(raw) > maxDecompressedBytes {
+			return nil, errDecompressedTooLarge
+		}
+		return raw, nil
+	default:
+		return nil, fmt.Errorf("unsupported content encoding")
+	}
+}
+
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	entry := RequestLog{Method: r.Method, Path: r.URL.Path, AuthorizationPresent: present(r)}
 
+	raw, err := readSubmitBody(w, r)
+	if err != nil {
+		s.record(entry)
+		if errors.Is(err, errDecompressedTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_BODY")
+		return
+	}
+
 	var req submitRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&req); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&req); err != nil {
 		s.record(entry)
 		writeError(w, http.StatusBadRequest, "INVALID_BODY")
 		return
