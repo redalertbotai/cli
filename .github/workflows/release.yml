@@ -12,6 +12,8 @@ name: Release
 # intentionally NOT part of this publication path.
 #
 # Never runs on push to main: triggers are version tags and workflow_dispatch.
+# A manual dispatch from a branch requires the `version` input. `dry_run` builds
+# and uploads artifacts without creating a release, pushing GHCR or moving v1.
 
 on:
   push:
@@ -19,6 +21,10 @@ on:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
+      version:
+        description: "Release version, e.g. v1.2.3. Required when dispatching from a branch; ignored for dry runs."
+        type: string
+        required: false
       dry_run:
         description: "Build artifacts without publishing"
         type: boolean
@@ -32,8 +38,60 @@ env:
   GO_VERSION: "1.23"
 
 jobs:
+  prepare:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Resolve version and publish policy
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          input="${INPUT_VERSION#v}"
+          if [ "$DRY_RUN" = "true" ]; then
+            v="0.0.0-dryrun"
+            publish=false
+          elif [ -n "$input" ]; then
+            v="$input"
+            publish=true
+          elif [[ "$REF" == refs/tags/v* ]]; then
+            v="${REF_NAME#v}"
+            publish=true
+          else
+            echo "::error::workflow_dispatch from a branch requires the 'version' input (for example v1.2.3)."
+            exit 1
+          fi
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid release version '$v'; expected vMAJOR.MINOR.PATCH[-prerelease]."
+            exit 1
+          fi
+          if [[ "$REF" == refs/tags/v* && -n "$input" && "$input" != "${REF_NAME#v}" ]]; then
+            echo "::error::version input '$input' does not match dispatched tag '${REF_NAME#v}'."
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$v" == *-* ]]; then prerelease=true; fi
+          {
+            echo "value=$v"
+            echo "tag=v$v"
+            echo "publish=$publish"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -66,23 +124,13 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Resolve version
-        id: version
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            v="${GITHUB_REF_NAME#v}"
-          else
-            v="0.0.0-dryrun"
-          fi
-          echo "value=$v" >> "$GITHUB_OUTPUT"
-
       - name: Build native binary
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           mkdir -p staging
           go build -trimpath \
-            -ldflags "-X github.com/redalertbotai/cli/internal/cli.Version=${{ steps.version.outputs.value }} -X github.com/redalertbotai/cli/internal/cli.Commit=${{ github.sha }} -X github.com/redalertbotai/cli/internal/cli.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -ldflags "-X github.com/redalertbotai/cli/internal/cli.Version=$VERSION -X github.com/redalertbotai/cli/internal/cli.Commit=${{ github.sha }} -X github.com/redalertbotai/cli/internal/cli.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -o "staging/redalert${{ matrix.goos == 'windows' && '.exe' || '' }}" \
             ./cmd/redalert
 
@@ -119,7 +167,7 @@ jobs:
     name: Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [build, e2e]
+    needs: [prepare, build, e2e]
     permissions:
       contents: write
     steps:
@@ -132,21 +180,22 @@ jobs:
         with:
           path: artifacts
 
-      - name: Resolve version
-        id: version
+      - name: Validate release tag target
+        if: ${{ needs.prepare.outputs.publish == 'true' }}
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            v="${GITHUB_REF_NAME#v}"
-          else
-            v="0.0.0-dryrun"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            existing="$(git rev-parse "refs/tags/$TAG^{commit}")"
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $TAG already exists at $existing, not at $GITHUB_SHA; choose another version."
+              exit 1
+            fi
           fi
-          echo "value=$v" >> "$GITHUB_OUTPUT"
 
       - name: Package archives and checksums
         env:
-          VERSION: ${{ steps.version.outputs.value }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           if ! command -v zip >/dev/null 2>&1; then
@@ -201,32 +250,36 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: ${{ github.event_name == 'push' && inputs.dry_run != true }}
+        if: ${{ needs.prepare.outputs.publish == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.prepare.outputs.tag }}
           files: dist/*
           generate_release_notes: true
           draft: false
-          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
   docker:
     name: Docker image (GHCR)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    needs: release
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true && !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-alpha') }}
+    needs: [prepare, release]
+    if: ${{ needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.prerelease != 'true' }}
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve version
-        id: version
+      - name: Resolve build metadata
+        id: meta
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          v="${GITHUB_REF_NAME#v}"
-          echo "value=$v" >> "$GITHUB_OUTPUT"
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
           echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       # The linux/arm64 leg runs the arm64 base image; without binfmt the
@@ -248,11 +301,11 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
-            VERSION=${{ steps.version.outputs.value }}
+            VERSION=${{ steps.meta.outputs.value }}
             COMMIT=${{ github.sha }}
-            DATE=${{ steps.version.outputs.date }}
+            DATE=${{ steps.meta.outputs.date }}
           tags: |
-            ghcr.io/redalertbotai/cli:${{ steps.version.outputs.value }}
+            ghcr.io/redalertbotai/cli:${{ steps.meta.outputs.value }}
             ghcr.io/redalertbotai/cli:latest
 
   # Floating major tag `v1`. It depends on `docker` (which depends on `release`)
@@ -263,8 +316,8 @@ jobs:
     name: Move tag v1
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [docker]
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true && !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-alpha') }}
+    needs: [prepare, docker]
+    if: ${{ needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.prerelease != 'true' }}
     permissions:
       contents: write
     steps:

@@ -132,12 +132,25 @@ Requirements:
 
 ## Release Process
 
-Releases are built with [GoReleaser](https://goreleaser.com/), configured in
-`.goreleaser.yaml`. The release workflow is driven by a `v*.*.*` tag.
+The release workflow is `.github/workflows/release.yml`. It runs when a tag
+matching `v*.*.*` is pushed, or manually from **Actions > Release > Run
+workflow**. A manual run can publish a release or only build artifacts:
 
-1. **Tag.** Pushing a tag matching `v*.*.*` (for example `v1.2.0`) starts the
-   release workflow.
-2. **Native CGO build matrix.** Because the binary links Tree-sitter, cross
+- **`version`** is optional when the workflow is dispatched from a `v*.*.*`
+  tag and required when it is dispatched from a branch. It accepts `v1.2.3` or
+  `1.2.3`, including prerelease suffixes such as `-rc.1`.
+- **`dry_run`** builds and uploads the archives but skips the GitHub Release,
+  the GHCR image and the `v1` tag move.
+
+A non-dry-run manual dispatch publishes/updates release `vX.Y.Z` at the selected
+commit, creates the tag if it does not exist, and uploads the five archives plus
+`checksums.txt`. If the tag already exists at a different commit, the run fails
+instead of publishing artifacts that do not match the tag. Pushing a version tag
+remains the preferred path for automation.
+
+Pipeline:
+
+1. **Native CGO build matrix.** Because the binary links Tree-sitter, cross
    compilation is not supported and each target is built on a native runner with
    `CGO_ENABLED=1`. The five supported targets are:
    - `linux/amd64`
@@ -145,14 +158,20 @@ Releases are built with [GoReleaser](https://goreleaser.com/), configured in
    - `darwin/amd64`
    - `darwin/arm64`
    - `windows/amd64`
-3. **Archives and checksums.** GoReleaser produces `.tar.gz` archives (`.zip` for
-   Windows) containing the binary, `LICENSE`, and `README.md`, plus a SHA-256
+2. **Archives and checksums.** The workflow packages `.tar.gz` archives (`.zip`
+   for Windows) containing the binary, `LICENSE`, and `README.md`, plus a SHA-256
    `checksums.txt`.
-4. **Changelog.** The GoReleaser changelog groups commits by the `feat`, `fix`,
-   `security`, and `docs` prefixes.
+3. **GitHub Release.** `softprops/action-gh-release` publishes the release with
+   generated release notes.
+4. **GHCR image.** Stable, non-dry-run releases push the multi-arch Docker image
+   after the release succeeds.
 5. **Floating `v1` tag.** The major-version tag `v1` is moved **last**, and only
-   for a stable release: a `v1.*.*` tag without `-rc` or `-alpha` suffixes, after
-   the release has succeeded.
+   for a stable release: a `1.*.*` version without `-rc` or `-alpha` suffixes,
+   after the binaries and the GHCR image have succeeded.
+
+GoReleaser (`.goreleaser.yaml`) is kept for local snapshot builds only
+(`goreleaser release --snapshot --clean --skip=publish`) and is not part of the
+publication path.
 
 ### Repository ruleset and `github-actions[bot]` bypass
 
@@ -161,7 +180,7 @@ Moving the floating `v1` tag is an intentional force-update, so the workflow
 needs an explicit exception:
 
 - The ruleset for tags `v*` must allow **bypass for `github-actions[bot]`**. This
-  is the only actor allowed to update existing `v*` tags, and only through the
+  is the only actor allowed to create or update `v*` tags, and only through the
   release workflow.
 - Without this bypass, the final `v1` step fails with a protected-tag error. The
   release itself is unaffected, because the versioned tag and its artifacts are
