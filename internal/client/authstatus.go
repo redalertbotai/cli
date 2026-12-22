@@ -15,7 +15,7 @@ type authStatusWire struct {
 	Valid           bool   `json:"valid"`
 	TenantSlug      string `json:"tenantSlug"`
 	Plan            string `json:"plan"`
-	QuotaRemaining  int64  `json:"quotaRemaining"`
+	QuotaRemaining  *int64 `json:"quotaRemaining"`
 	MaxPayloadChars int    `json:"maxPayloadChars"`
 }
 
@@ -24,7 +24,7 @@ type authStatusWire struct {
 // domain.ErrTenantSuspended; both are terminal. Other statuses return a generic
 // error that does not include the response body or the API key.
 func (c *Client) CheckAuthStatus(ctx context.Context) (domain.AuthStatus, error) {
-	req, err := c.newRequest(ctx, http.MethodGet, "v1/cli/auth/status", nil)
+	req, err := c.newRequest(ctx, http.MethodGet, "v1/cli/auth/status", nil, "")
 	if err != nil {
 		return domain.AuthStatus{}, fmt.Errorf("check auth status: %w", err)
 	}
@@ -43,13 +43,18 @@ func (c *Client) CheckAuthStatus(ctx context.Context) (domain.AuthStatus, error)
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&wire); err != nil {
 			return domain.AuthStatus{}, fmt.Errorf("check auth status: decode response: %w", err)
 		}
-		return domain.AuthStatus{
+		status := domain.AuthStatus{
 			Valid:           wire.Valid,
 			TenantSlug:      wire.TenantSlug,
 			Plan:            wire.Plan,
-			QuotaRemaining:  wire.QuotaRemaining,
 			MaxPayloadChars: wire.MaxPayloadChars,
-		}, nil
+		}
+		// A missing quotaRemaining is "unknown", distinct from an explicit 0.
+		if wire.QuotaRemaining != nil {
+			status.QuotaRemaining = *wire.QuotaRemaining
+			status.QuotaKnown = true
+		}
+		return status, nil
 	case http.StatusUnauthorized:
 		return domain.AuthStatus{}, fmt.Errorf("check auth status: %w", domain.ErrUnauthorized)
 	case http.StatusForbidden:

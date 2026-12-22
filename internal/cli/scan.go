@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -37,6 +38,7 @@ const (
 	flagConcurrency     = "concurrency"
 	flagPollTimeout     = "poll-timeout"
 	flagYes             = "yes"
+	flagNoCompression   = "no-compression"
 )
 
 const (
@@ -134,8 +136,10 @@ type scanFlags struct {
 	dryRun          bool
 	noColor         bool
 	concurrency     int
+	concurrencySet  bool
 	pollTimeout     time.Duration
 	yes             bool
+	noCompression   bool
 }
 
 // newScanCommand returns the `scan` subcommand.
@@ -153,18 +157,28 @@ paths with sizes, and skipped entries grouped by reason. Dry runs never read
 file contents into the output and make no network requests.
 
 Without --dry-run, the command checks the API key and auth status, slices the
-workspace into batches, and submits them. Plans with more than 5 batches ask
-for confirmation on an interactive terminal; use --yes to skip the prompt. The
-command exits with code 2 when findings meet or exceed --fail-on.
+workspace into batches, and submits them. The .git/ directory is always
+ignored and never appears in skipped entries. On a TRIAL plan the concurrency
+defaults to 1 with a warning. If the remaining quota is lower than the number
+of batches, the scan aborts before any batch is submitted. Batch payloads of
+1024 bytes or more are gzip-compressed in memory before upload, unless
+--no-compression is set; the --max-payload-chars budget always applies to the
+uncompressed JSON.
+
+Plans with more than 5 batches ask for confirmation on an interactive terminal;
+use --yes to skip the prompt. The command exits with code 2 when findings meet
+or exceed --fail-on.
 
 BYOK flags (--llm-base-url, --llm-api-key, --llm-model) must be set together.
 The API key is kept in memory for the invocation and is never persisted.`,
 		Example: `  redalert scan --dry-run
   redalert scan --fail-on high --concurrency 5
-  redalert scan --diff origin/main --yes`,
+  redalert scan --diff origin/main --yes
+  redalert scan --no-compression --yes`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			f.diffSet = cmd.Flags().Changed(flagDiff)
+			f.concurrencySet = cmd.Flags().Changed(flagConcurrency)
 			return runScan(cmd, deps, f)
 		},
 		// The root command reports errors and usage once, after redaction.
@@ -189,6 +203,7 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.IntVar(&f.concurrency, flagConcurrency, defaultConcurrency, "analysis batches submitted in parallel, from 1 to 10")
 	flags.DurationVar(&f.pollTimeout, flagPollTimeout, defaultPollTimeout, "maximum wait for each batch analysis to reach a terminal state")
 	flags.BoolVarP(&f.yes, flagYes, "y", false, "submit without the confirmation prompt when the plan has more than 5 batches")
+	flags.BoolVar(&f.noCompression, flagNoCompression, false, "send analysis batches as plain JSON without gzip Content-Encoding (troubleshooting and staging smokes)")
 
 	cmd.MarkFlagsMutuallyExclusive(flagDiff, flagStaged)
 
@@ -262,13 +277,22 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		return fmt.Errorf("parse API URL: %w", err)
 	}
 	c := deps.newClient(endpoint, resolved.APIKey, "red-alert-bot-cli/"+Version, client.Options{
-		Concurrency: f.concurrency,
-		PollTimeout: f.pollTimeout,
+		Concurrency:        f.concurrency,
+		PollTimeout:        f.pollTimeout,
+		DisableCompression: f.noCompression,
 	})
 
 	status, err := checkScanAuth(ctx, c)
 	if err != nil {
 		return err
+	}
+	if strings.EqualFold(status.Plan, "TRIAL") && f.concurrency > 1 {
+		if f.concurrencySet {
+			logger.Warn("TRIAL plan: --concurrency above 1 may be rate limited (HTTP 429)", "concurrency", f.concurrency)
+		} else {
+			logger.Warn("TRIAL plan detected: limiting concurrency to 1")
+			c = c.WithConcurrency(1)
+		}
 	}
 	maxChars := f.maxPayloadChars
 	if status.MaxPayloadChars > 0 && int64(status.MaxPayloadChars) < maxChars {
@@ -290,6 +314,11 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	})
 	if err != nil {
 		return fmt.Errorf("slice workspace: %w", err)
+	}
+
+	if status.QuotaKnown && status.QuotaRemaining >= 0 && int64(len(plan.Batches)) > status.QuotaRemaining {
+		return fmt.Errorf("insufficient quota: scan requires %d batches, but only %d remain",
+			len(plan.Batches), status.QuotaRemaining)
 	}
 
 	if err := checkBatchGuard(cmd, deps, f.yes, len(plan.Batches)); err != nil {

@@ -23,44 +23,41 @@ const (
 	analysesPath = "v1/cli/analyses"
 )
 
-// Submit serializes batch with meta and sends it to POST /v1/cli/analyses.
+// Submit serializes batch with meta and sends it to POST /v1/cli/analyses. It
+// is encodePayload followed by submitPrepared.
 //
-// The encoded body is checked against meta.MaxPayloadChars after json.Marshal
-// and before any network call. An oversized body returns a
-// *domain.PayloadTooLargeError with Local set to true. Submit does not retry:
-// retries belong to the worker pool.
+// The uncompressed JSON is checked against meta.MaxPayloadChars before any
+// network call. An oversized body returns a *domain.PayloadTooLargeError with
+// Local set to true. Submit does not retry: retries belong to the worker pool,
+// which prepares the payload once and calls submitPrepared per attempt.
 func (c *Client) Submit(ctx context.Context, batch domain.AnalysisBatch, meta RequestMeta) (domain.SubmissionAck, error) {
-	maxChars := meta.MaxPayloadChars
-	if maxChars <= 0 {
-		maxChars = defaultMaxPayloadChars
-	}
-
-	body, err := json.Marshal(requestFrom(batch, meta))
-	if err != nil {
-		return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: encode payload: %w", batch.Index, err)
-	}
-	if len(body) > maxChars {
-		return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: %w", batch.Index,
-			&domain.PayloadTooLargeError{Local: true, MaxPayloadChars: maxChars})
-	}
-
-	req, err := c.newRequest(ctx, http.MethodPost, analysesPath, body)
+	p, err := c.encodePayload(batch, meta)
 	if err != nil {
 		return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: %w", batch.Index, err)
+	}
+	return c.submitPrepared(ctx, batch.Index, p)
+}
+
+// submitPrepared sends an already encoded payload to POST /v1/cli/analyses and
+// maps the response. It performs no serialization, so retries reuse p.body.
+func (c *Client) submitPrepared(ctx context.Context, batchIndex int, p encodedPayload) (domain.SubmissionAck, error) {
+	req, err := c.newRequest(ctx, http.MethodPost, analysesPath, p.body, p.contentEncoding)
+	if err != nil {
+		return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: %w", batchIndex, err)
 	}
 	resp, err := c.doer.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: %w", batch.Index, ctxErr)
+			return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: %w", batchIndex, ctxErr)
 		}
 		// Transport failures (timeouts, resets, refused connections) are retryable.
 		return domain.SubmissionAck{}, &retryableError{
-			err: fmt.Errorf("submit analysis batch %d: transport: %w", batch.Index, err),
+			err: fmt.Errorf("submit analysis batch %d: transport: %w", batchIndex, err),
 		}
 	}
 	defer drainAndClose(resp)
 
-	op := fmt.Sprintf("submit analysis batch %d", batch.Index)
+	op := fmt.Sprintf("submit analysis batch %d", batchIndex)
 	if resp.StatusCode != http.StatusAccepted {
 		return domain.SubmissionAck{}, classifyStatus(resp, op, c.opts.Clock.Now())
 	}

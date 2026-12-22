@@ -71,6 +71,8 @@ type RawAnalysisResult struct {
 }
 
 // AuthStatus is the tenant state returned by GET /v1/cli/auth/status.
+// QuotaRemaining is meaningful only when QuotaKnown is true; QuotaKnown=false
+// means the server omitted quotaRemaining (unknown, not zero).
 // MaxPayloadChars is the server-side ceiling for a single batch; zero means
 // the server did not report one.
 type AuthStatus struct {
@@ -78,6 +80,7 @@ type AuthStatus struct {
 	TenantSlug      string
 	Plan            string
 	QuotaRemaining  int64
+	QuotaKnown      bool
 	MaxPayloadChars int
 }
 

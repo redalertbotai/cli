@@ -177,3 +177,35 @@ func TestRealSleeperHonoursContext(t *testing.T) {
 		t.Fatal("expected context error from cancelled Sleep")
 	}
 }
+
+// TestWithConcurrencyReturnsIndependentCopy verifies that WithConcurrency
+// returns a copy with the new limit, leaves the original unchanged, and shares
+// the injected HTTPDoer.
+func TestWithConcurrencyReturnsIndependentCopy(t *testing.T) {
+	doer := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(doer.Close)
+	clk := newFakeClock()
+	slp := &fakeSleeper{clock: clk}
+	original := newTimedClient(t, testBaseURL, doer.Client(), clk, slp, Options{Concurrency: 3})
+
+	copied := original.WithConcurrency(1)
+
+	if original.opts.Concurrency != 3 {
+		t.Fatalf("original Concurrency = %d, want 3", original.opts.Concurrency)
+	}
+	if copied.opts.Concurrency != 1 {
+		t.Fatalf("copy Concurrency = %d, want 1", copied.opts.Concurrency)
+	}
+	if copied == original {
+		t.Fatal("WithConcurrency must return a new *Client")
+	}
+	if copied.opts.HTTPDoer != original.opts.HTTPDoer {
+		t.Fatal("copy must share the HTTPDoer with the original")
+	}
+	if copied.opts.Clock != original.opts.Clock || copied.opts.Sleeper != original.opts.Sleeper {
+		t.Fatal("copy must share Clock and Sleeper with the original")
+	}
+	if defaulted := original.WithConcurrency(0); defaulted.opts.Concurrency != defaultConcurrency {
+		t.Fatalf("WithConcurrency(0) Concurrency = %d, want %d", defaulted.opts.Concurrency, defaultConcurrency)
+	}
+}

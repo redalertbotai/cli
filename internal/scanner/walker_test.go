@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"io/fs"
 	"reflect"
 	"strings"
 	"testing"
@@ -161,6 +162,103 @@ func TestWalkCancelledContext(t *testing.T) {
 	_, err := Walk(ctx, fstest.MapFS{"a.go": {Data: []byte("package a\n")}}, 0)
 	if err == nil {
 		t.Fatal("expected context error, got nil")
+	}
+}
+
+func TestWalkSkipsGitDirectory(t *testing.T) {
+	fsys := fstest.MapFS{
+		".gitignore":                    {Data: []byte("!.git/\n.git/\n")},
+		"main.go":                       {Data: []byte("package main\n")},
+		".git/index":                    {Data: []byte("DIRC\x00\x01")},
+		".git/config":                   {Data: []byte("[core]\n")},
+		".git/objects/pack/pack-x.pack": {Data: []byte("PACK\x00\x00")},
+		"vendor/x/.git/config":          {Data: []byte("[remote]\n")},
+		"vendor/x/lib.go":               {Data: []byte("package x\n")},
+		"src/app.py":                    {Data: []byte("print(1)\n")},
+	}
+
+	got, err := Walk(context.Background(), fsys, 0)
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+
+	for _, s := range got.Skipped {
+		if hasGitSegment(s.Path) {
+			t.Errorf("git path listed in Skipped: %s", s.Path)
+		}
+	}
+	for _, f := range got.Files {
+		if hasGitSegment(f.Path) {
+			t.Errorf("git path listed in Files: %s", f.Path)
+		}
+	}
+	for _, m := range got.Manifests {
+		if hasGitSegment(m.Path) {
+			t.Errorf("git path listed in Manifests: %s", m.Path)
+		}
+	}
+
+	var files []string
+	for _, f := range got.Files {
+		files = append(files, f.Path)
+	}
+	wantFiles := []string{"main.go", "src/app.py", "vendor/x/lib.go"}
+	if !reflect.DeepEqual(files, wantFiles) {
+		t.Errorf("Files = %v, want %v", files, wantFiles)
+	}
+}
+
+func TestWalkSkipsGitFile(t *testing.T) {
+	// Worktree/submodule: .git is a regular file pointing elsewhere.
+	fsys := fstest.MapFS{
+		".git":    {Data: []byte("gitdir: /elsewhere/.git/worktrees/wt\n")},
+		"main.go": {Data: []byte("package main\n")},
+	}
+
+	got, err := Walk(context.Background(), fsys, 0)
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	if _, ok := skipMap(got.Skipped)[".git"]; ok {
+		t.Errorf(".git file must not be recorded in Skipped: %v", got.Skipped)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "main.go" {
+		t.Errorf("Files = %+v, want only main.go", got.Files)
+	}
+	if len(got.Skipped) != 0 {
+		t.Errorf("Skipped = %v, want empty", got.Skipped)
+	}
+}
+
+// noStatFile fails the test if the pipeline reaches stat or read for a git path.
+type noStatFile struct{ t *testing.T }
+
+func (n noStatFile) stat() (fs.FileInfo, bool, error) {
+	n.t.Helper()
+	n.t.Error("stat must not be called for git paths")
+	return nil, false, nil
+}
+
+func TestInspectFileSkipsGitPaths(t *testing.T) {
+	fsys := fstest.MapFS{
+		".git/index":       {Data: []byte("DIRC\x00\x01")},
+		"a/.git/config":    {Data: []byte("[core]\n")},
+		"a/.git/objects/x": {Data: []byte("zlib\n")},
+	}
+	matcher, err := NewIgnoreMatcher()
+	if err != nil {
+		t.Fatalf("NewIgnoreMatcher: %v", err)
+	}
+
+	for _, p := range []string{".git/index", "a/.git/config", "a/.git/objects/x"} {
+		var result domain.ScanResult
+		probe := noStatFile{t: t}
+		if err := inspectFile(fsys, p, matcher, MaxFileSizeBytes, &result, probe.stat); err != nil {
+			t.Fatalf("inspectFile(%s): %v", p, err)
+		}
+		if len(result.Files)+len(result.Manifests)+len(result.Skipped) != 0 {
+			t.Errorf("inspectFile(%s) altered result: %+v", p, result)
+		}
 	}
 }
 

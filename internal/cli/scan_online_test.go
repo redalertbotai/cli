@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,8 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -61,15 +64,33 @@ func newTestServer(t *testing.T, items string) (*httptest.Server, *atomic.Int32)
 // An empty depsJSON yields an empty list.
 func newTestServerWithDeps(t *testing.T, items, depsJSON string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
-	var posts atomic.Int32
+	srv, posts, _ := newTestServerWithAuth(t, items, depsJSON, onlineAuthStatusBody)
+	return srv, posts
+}
+
+// newTestServerWithAuth behaves like newTestServerWithDeps but answers
+// GET /v1/cli/auth/status with authBody. It also returns the peak number of
+// concurrent POST /v1/cli/analyses requests observed while in flight.
+func newTestServerWithAuth(t *testing.T, items, depsJSON, authBody string) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	var posts, inFlight, maxInFlight atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/auth/status":
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, onlineAuthStatusBody)
+			_, _ = io.WriteString(w, authBody)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/analyses":
 			posts.Add(1)
+			n := inFlight.Add(1)
+			for {
+				m := maxInFlight.Load()
+				if n <= m || maxInFlight.CompareAndSwap(m, n) {
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+			inFlight.Add(-1)
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = io.WriteString(w, onlineSubmitBody)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/analyses/u-1":
@@ -81,7 +102,7 @@ func newTestServerWithDeps(t *testing.T, items, depsJSON string) (*httptest.Serv
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return srv, &posts
+	return srv, &posts, &maxInFlight
 }
 
 // depsFor builds scan dependencies that talk to srv through its HTTP doer,
@@ -104,9 +125,10 @@ func depsFor(t *testing.T, srv *httptest.Server, apiKey string, tty bool) scanDe
 		},
 		newClient: func(u *url.URL, key, ua string, opts client.Options) *client.Client {
 			return client.New(u, key, ua, client.Options{
-				HTTPDoer:    srv.Client(),
-				Concurrency: opts.Concurrency,
-				PollTimeout: opts.PollTimeout,
+				HTTPDoer:           srv.Client(),
+				Concurrency:        opts.Concurrency,
+				PollTimeout:        opts.PollTimeout,
+				DisableCompression: opts.DisableCompression,
 			})
 		},
 		git:        fakeGit{},
@@ -348,5 +370,170 @@ func TestScanOnlineVerboseRedaction(t *testing.T) {
 		if strings.Contains(output, onlineAPIKey) {
 			t.Errorf("%s leaked the API key under --verbose", name)
 		}
+	}
+}
+
+// sixBatchBudgetArgs is the flag set that yields six batches from multiBatchWorkspace.
+var sixBatchBudgetArgs = []string{"--max-payload-chars", onlineBatchBudget}
+
+func TestScanTrialForcesConcurrencyOne(t *testing.T) {
+	root := multiBatchWorkspace(t)
+	const trialAuth = `{"valid":true,"tenantSlug":"acme","plan":"TRIAL","quotaRemaining":42,"maxPayloadChars":500000}`
+	srv, posts, maxInFlight := newTestServerWithAuth(t, findingJSON("HIGH", "fp-1"), "", trialAuth)
+
+	args := append([]string{"--path", root, "--yes", "--fail-on", "critical"}, sixBatchBudgetArgs...)
+	run := execScanOnline(t, depsFor(t, srv, onlineAPIKey, false), args...)
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	if posts.Load() != 6 {
+		t.Fatalf("POST calls = %d, want 6", posts.Load())
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("max in-flight submissions = %d, want 1 on TRIAL", got)
+	}
+	if !strings.Contains(run.stderr, "TRIAL plan detected: limiting concurrency to 1") {
+		t.Fatalf("stderr missing TRIAL warning:\n%s", run.stderr)
+	}
+}
+
+func TestScanTrialExplicitConcurrencyWarns(t *testing.T) {
+	root := multiBatchWorkspace(t)
+	const trialAuth = `{"valid":true,"tenantSlug":"acme","plan":"TRIAL","quotaRemaining":42,"maxPayloadChars":500000}`
+	srv, posts, maxInFlight := newTestServerWithAuth(t, findingJSON("HIGH", "fp-1"), "", trialAuth)
+
+	args := append([]string{"--path", root, "--yes", "--fail-on", "critical", "--concurrency", "2"}, sixBatchBudgetArgs...)
+	run := execScanOnline(t, depsFor(t, srv, onlineAPIKey, false), args...)
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	if posts.Load() != 6 {
+		t.Fatalf("POST calls = %d, want 6", posts.Load())
+	}
+	if got := maxInFlight.Load(); got > 2 {
+		t.Fatalf("max in-flight submissions = %d, want <= 2", got)
+	}
+	if !strings.Contains(run.stderr, "TRIAL plan: --concurrency above 1 may be rate limited (HTTP 429)") {
+		t.Fatalf("stderr missing explicit TRIAL warning:\n%s", run.stderr)
+	}
+}
+
+func TestScanQuotaInsufficientAborts(t *testing.T) {
+	root := multiBatchWorkspace(t)
+	const lowQuotaAuth = `{"valid":true,"tenantSlug":"acme","plan":"pro","quotaRemaining":1,"maxPayloadChars":500000}`
+	srv, posts, _ := newTestServerWithAuth(t, findingJSON("HIGH", "fp-1"), "", lowQuotaAuth)
+
+	args := append([]string{"--path", root, "--fail-on", "critical"}, sixBatchBudgetArgs...)
+	run := execScanOnlineStdin(t, depsFor(t, srv, onlineAPIKey, true), "y\n", args...)
+	want := "insufficient quota: scan requires 6 batches, but only 1 remain"
+	if run.err == nil || run.err.Error() != want {
+		t.Fatalf("error = %v, want %q", run.err, want)
+	}
+	if got := ExitCode(run.err); got != ExitFailure {
+		t.Fatalf("exit code = %d, want %d", got, ExitFailure)
+	}
+	if posts.Load() != 0 {
+		t.Fatalf("POST calls = %d, want 0", posts.Load())
+	}
+	if strings.Contains(run.stderr, "Submit 6 analysis batches") {
+		t.Fatalf("quota failure must not prompt:\n%s", run.stderr)
+	}
+}
+
+func TestScanQuotaUnknownSkipsCheck(t *testing.T) {
+	root := writeOnlineWorkspace(t, map[string]string{
+		"main.go": "package main\nfunc main(){}\n",
+	})
+	const noQuotaAuth = `{"valid":true,"tenantSlug":"acme","plan":"pro","maxPayloadChars":500000}`
+	srv, posts, _ := newTestServerWithAuth(t, findingJSON("HIGH", "fp-1"), "", noQuotaAuth)
+
+	run := execScanOnline(t, depsFor(t, srv, onlineAPIKey, false), "--path", root, "--yes", "--fail-on", "critical")
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	if posts.Load() == 0 {
+		t.Fatal("POST calls = 0, want > 0 when quota is unknown")
+	}
+}
+
+func TestScanCompressionEndToEnd(t *testing.T) {
+	filler := strings.Repeat("y", 2000)
+	root := writeOnlineWorkspace(t, map[string]string{
+		"main.go": "package main\n// " + filler + "\nfunc main(){}\n",
+	})
+
+	var (
+		mu        sync.Mutex
+		encodings []string
+		bodies    [][]byte
+	)
+	inner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/auth/status":
+			_, _ = io.WriteString(w, onlineAuthStatusBody)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/analyses":
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			encodings = append(encodings, r.Header.Get("Content-Encoding"))
+			bodies = append(bodies, raw)
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, onlineSubmitBody)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/analyses/u-1":
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":"u-1","status":"COMPLETED","resultAvailable":true,"durationMs":1,"items":[%s]}`, findingJSON("HIGH", "fp-1"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(inner.Close)
+	deps := depsFor(t, inner, onlineAPIKey, false)
+
+	compressed := execScanOnline(t, deps, "--path", root, "--yes", "--fail-on", "critical", "--format", "json")
+	if compressed.err != nil {
+		t.Fatalf("compressed scan failed: %v\nstderr:\n%s", compressed.err, compressed.stderr)
+	}
+	plain := execScanOnline(t, deps, "--path", root, "--yes", "--fail-on", "critical", "--format", "json", "--no-compression")
+	if plain.err != nil {
+		t.Fatalf("--no-compression scan failed: %v\nstderr:\n%s", plain.err, plain.stderr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(encodings) != 2 {
+		t.Fatalf("POST calls = %d, want 2", len(encodings))
+	}
+	if encodings[0] != "gzip" {
+		t.Fatalf("first run Content-Encoding = %q, want gzip", encodings[0])
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(bodies[0]))
+	if err != nil {
+		t.Fatalf("first run body is not gzip: %v", err)
+	}
+	decoded, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatalf("decompress first run body: %v", err)
+	}
+	if !json.Valid(decoded) {
+		t.Fatal("decompressed first run body is not valid JSON")
+	}
+	if encodings[1] != "" {
+		t.Fatalf("--no-compression run Content-Encoding = %q, want empty", encodings[1])
+	}
+	if !json.Valid(bodies[1]) {
+		t.Fatal("--no-compression body is not valid JSON")
+	}
+	var got, want struct {
+		Findings json.RawMessage `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(compressed.stdout), &got); err != nil {
+		t.Fatalf("compressed report is not valid JSON: %v", err)
+	}
+	if err := json.Unmarshal([]byte(plain.stdout), &want); err != nil {
+		t.Fatalf("plain report is not valid JSON: %v", err)
+	}
+	if string(got.Findings) != string(want.Findings) || len(got.Findings) == 0 {
+		t.Fatalf("findings differ between compressed and uncompressed runs:\n%s\n%s", got.Findings, want.Findings)
 	}
 }

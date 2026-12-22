@@ -1,6 +1,8 @@
 package client
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +19,32 @@ import (
 )
 
 const testAPIKey = "test-api-key-value"
+
+// readRequestBody returns the decompressed request body, honouring
+// Content-Encoding: gzip so handlers never assume plaintext.
+func readRequestBody(t *testing.T, r *http.Request) []byte {
+	t.Helper()
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Errorf("read request body: %v", err)
+		return nil
+	}
+	if r.Header.Get("Content-Encoding") != "gzip" {
+		return raw
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Errorf("gzip reader: %v", err)
+		return nil
+	}
+	defer func() { _ = zr.Close() }()
+	out, err := io.ReadAll(zr)
+	if err != nil {
+		t.Errorf("gzip read: %v", err)
+		return nil
+	}
+	return out
+}
 
 // newSubmitTestClient returns a Client wired to srv through its own HTTP client.
 // srv is an httptest server on loopback, so the endpoint policy accepts http://.
@@ -73,7 +101,7 @@ func TestSubmitAcceptedReturnsAckAndSendsContract(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 		gotRequestID = r.Header.Get("X-Request-Id")
 		gotCT = r.Header.Get("Content-Type")
-		if err := json.NewDecoder(r.Body).Decode(&seen); err != nil {
+		if err := json.Unmarshal(readRequestBody(t, r), &seen); err != nil {
 			t.Errorf("decode request body: %v", err)
 		}
 		writeAccepted(w, "1500")
@@ -186,7 +214,7 @@ func TestSubmitLLMOverridePresenceAndAbsence(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var seen map[string]any
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_ = json.NewDecoder(r.Body).Decode(&seen)
+				_ = json.Unmarshal(readRequestBody(t, r), &seen)
 				writeAccepted(w, "")
 			}))
 			defer srv.Close()
@@ -371,6 +399,137 @@ func TestSubmitErrorDoesNotLeakSecretsOrContent(t *testing.T) {
 			t.Fatalf("error leaks %q: %v", forbidden, err)
 		}
 	}
+}
+
+func TestSubmitGzipAboveThreshold(t *testing.T) {
+	batch := largeBatch(200)
+	want, err := json.Marshal(requestFrom(batch, testMeta()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotEncoding, gotCT string
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEncoding = r.Header.Get("Content-Encoding")
+		gotCT = r.Header.Get("Content-Type")
+		gotBody = readRequestBody(t, r)
+		writeAccepted(w, "")
+	}))
+	defer srv.Close()
+
+	ack, err := newSubmitTestClient(t, srv).Submit(context.Background(), batch, testMeta())
+	if err != nil {
+		t.Fatalf("Submit() error = %v", err)
+	}
+	if gotEncoding != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", gotEncoding)
+	}
+	if gotCT != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", gotCT)
+	}
+	if !bytes.Equal(gotBody, want) {
+		t.Fatal("decompressed request body differs from the original JSON")
+	}
+	if ack.AnalysisUUID != "u-1" {
+		t.Fatalf("ack = %+v", ack)
+	}
+}
+
+func TestSubmitBelowThresholdAndNoCompression(t *testing.T) {
+	tests := []struct {
+		name  string
+		batch domain.AnalysisBatch
+		opts  Options
+	}{
+		{"below threshold sends plain", testBatch(), Options{}},
+		{"DisableCompression sends plain above threshold", largeBatch(200), Options{DisableCompression: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotEncoding string
+			var gotBody []byte
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotEncoding = r.Header.Get("Content-Encoding")
+				gotBody = readRequestBody(t, r)
+				writeAccepted(w, "")
+			}))
+			defer srv.Close()
+
+			c := New(mustURL(t, srv.URL), testAPIKey, "red-alert-bot-cli-test", Options{
+				HTTPDoer:           srv.Client(),
+				DisableCompression: tt.opts.DisableCompression,
+			})
+			if _, err := c.Submit(context.Background(), tt.batch, testMeta()); err != nil {
+				t.Fatalf("Submit() error = %v", err)
+			}
+			if gotEncoding != "" {
+				t.Fatalf("Content-Encoding = %q, want none", gotEncoding)
+			}
+			if !json.Valid(gotBody) {
+				t.Fatal("plain body is not valid JSON")
+			}
+		})
+	}
+}
+
+func TestSubmitRetryReusesCompressedBody(t *testing.T) {
+	var bodies [][]byte
+	var encodings []string
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		bodies = append(bodies, readRequestBodyRaw(t, r))
+		encodings = append(encodings, r.Header.Get("Content-Encoding"))
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		writeAccepted(w, "")
+	}))
+	defer srv.Close()
+
+	clk := newFakeClock()
+	slp := &fakeSleeper{clock: clk}
+	c := newTimedClient(t, srv.URL, srv.Client(), clk, slp, Options{})
+
+	// Mirror runBatch: prepare once outside doWithRetry, then retry submitPrepared.
+	payload, err := c.encodePayload(largeBatch(200), testMeta())
+	if err != nil {
+		t.Fatalf("encodePayload() error = %v", err)
+	}
+	err = c.doWithRetry(context.Background(), func() error {
+		_, submitErr := c.submitPrepared(context.Background(), 1, payload)
+		return submitErr
+	})
+	if err != nil {
+		t.Fatalf("doWithRetry error = %v", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("POST attempts = %d, want 2", n)
+	}
+	if !bytes.Equal(bodies[0], bodies[1]) {
+		t.Fatal("retry sent different bytes: payload was re-serialized or re-compressed")
+	}
+	for i, enc := range encodings {
+		if enc != "gzip" {
+			t.Fatalf("attempt %d Content-Encoding = %q, want gzip", i+1, enc)
+		}
+	}
+	if got := slp.recorded(); len(got) != 1 || got[0] != time.Second {
+		t.Fatalf("sleeps = %v, want [1s] from Retry-After", got)
+	}
+}
+
+// readRequestBodyRaw returns the body exactly as sent on the wire.
+func readRequestBodyRaw(t *testing.T, r *http.Request) []byte {
+	t.Helper()
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Errorf("read raw request body: %v", err)
+	}
+	return raw
 }
 
 func TestRequestWireStringMasksContentAndKey(t *testing.T) {

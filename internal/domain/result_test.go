@@ -52,8 +52,8 @@ func TestSubmissionAckAndAuthStatusFields(t *testing.T) {
 	if ack.PollAfter != 2*time.Second || !ack.Replayed {
 		t.Fatalf("unexpected ack: %+v", ack)
 	}
-	st := AuthStatus{Valid: true, TenantSlug: "acme", Plan: "pro", QuotaRemaining: 42, MaxPayloadChars: 500000}
-	if st.QuotaRemaining != 42 || st.MaxPayloadChars != 500000 {
+	st := AuthStatus{Valid: true, TenantSlug: "acme", Plan: "pro", QuotaRemaining: 42, QuotaKnown: true, MaxPayloadChars: 500000}
+	if st.QuotaRemaining != 42 || !st.QuotaKnown || st.MaxPayloadChars != 500000 {
 		t.Fatalf("unexpected auth status: %+v", st)
 	}
 }

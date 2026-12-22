@@ -112,7 +112,7 @@ func (c *Client) fetchAnalysis(ctx context.Context, uuid string) (domain.BatchRe
 // with code LLM_OVERRIDE_REJECTED maps to domain.ErrLLMOverrideRejected.
 func (c *Client) getAnalysis(ctx context.Context, uuid string, out *analysisWire) error {
 	op := "poll analysis " + uuid
-	req, err := c.newRequest(ctx, http.MethodGet, analysesPath+"/"+uuid, nil)
+	req, err := c.newRequest(ctx, http.MethodGet, analysesPath+"/"+uuid, nil, "")
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
