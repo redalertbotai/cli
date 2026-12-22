@@ -150,6 +150,10 @@ and uploads the five archives plus `checksums.txt`. If the tag already exists at
 a different commit, the run fails instead of publishing artifacts that do not
 match the tag. Pushing a version tag remains the preferred path for automation.
 
+The release workflow does not re-run E2E. Pull-request CI (Build, Test, Vet and
+Lint) is the merge gate enforced by the `main` ruleset; the E2E suite remains
+available for local validation as described above.
+
 Pipeline:
 
 1. **Native CGO build matrix.** Because the binary links Tree-sitter, cross
