@@ -137,16 +137,18 @@ matching `v*.*.*` is pushed, or manually from **Actions > Release > Run
 workflow**. A manual run can publish a release or only build artifacts:
 
 - **`version`** is optional when the workflow is dispatched from a `v*.*.*`
-  tag and required when it is dispatched from a branch. It accepts `v1.2.3` or
-  `1.2.3`, including prerelease suffixes such as `-rc.1`.
+  tag, required when it is dispatched from `main`, and other branches are
+  dry-run only. It accepts `v1.2.3` or `1.2.3`, including prerelease suffixes
+  such as `-rc.1`.
 - **`dry_run`** builds and uploads the archives but skips the GitHub Release,
   the GHCR image and the `v1` tag move.
 
-A non-dry-run manual dispatch publishes/updates release `vX.Y.Z` at the selected
-commit, creates the tag if it does not exist, and uploads the five archives plus
-`checksums.txt`. If the tag already exists at a different commit, the run fails
-instead of publishing artifacts that do not match the tag. Pushing a version tag
-remains the preferred path for automation.
+A non-dry-run manual dispatch must be started from `main` or from a `v*.*.*`
+tag; other branches are supported only with `dry_run=true`. It publishes/updates
+release `vX.Y.Z` at the selected commit, creates the tag if it does not exist,
+and uploads the five archives plus `checksums.txt`. If the tag already exists at
+a different commit, the run fails instead of publishing artifacts that do not
+match the tag. Pushing a version tag remains the preferred path for automation.
 
 Pipeline:
 
