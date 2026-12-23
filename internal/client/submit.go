@@ -14,7 +14,7 @@ import (
 
 const (
 	// defaultMaxPayloadChars is the local ceiling used when RequestMeta does not set one.
-	defaultMaxPayloadChars = 500000
+	defaultMaxPayloadChars = 250000
 	// defaultPollAfter is used when the 202 response has no valid pollAfterMs.
 	defaultPollAfter = 2 * time.Second
 	// minPollAfter is the safety floor for the first poll interval.

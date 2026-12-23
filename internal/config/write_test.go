@@ -10,7 +10,7 @@ import (
 
 func TestSaveRoundTripAndPermissions(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "redalert-home")
-	want := Config{APIURL: "https://api.redalertbot.ai", SaaSAPIKey: "rdl_saved"}
+	want := Config{APIURL: "https://api.redalertbot.ai", Lang: "pt-BR", SaaSAPIKey: "rdl_saved"}
 
 	if err := Save(home, want); err != nil {
 		t.Fatalf("Save: %v", err)

@@ -86,7 +86,7 @@ func TestCountFailedCountsNonCompletedTerminal(t *testing.T) {
 // TestValidateAllowsOnlineMarkdownSARIFAndOut verifies that online scans accept
 // markdown and sarif and --out, while dry-run stays terminal-only.
 func TestValidateAllowsOnlineMarkdownSARIFAndOut(t *testing.T) {
-	base := scanFlags{failOn: defaultFailOn, maxPayloadChars: defaultMaxPayloadChars, concurrency: defaultConcurrency, pollTimeout: defaultPollTimeout}
+	base := scanFlags{failOn: defaultFailOn, format: formatTerminal, lang: domain.DefaultLanguage, maxPayloadChars: defaultMaxPayloadChars, concurrency: defaultConcurrency, pollTimeout: defaultPollTimeout}
 	for _, format := range []string{formatMarkdown, formatSARIF, formatJSON} {
 		f := base
 		f.format = format
@@ -100,5 +100,17 @@ func TestValidateAllowsOnlineMarkdownSARIFAndOut(t *testing.T) {
 	dry.format = formatSARIF
 	if err := dry.validate(); err == nil {
 		t.Error("validate(dry-run, sarif) = nil, want error")
+	}
+	for _, lang := range []string{"en", "pt", "pt-BR"} {
+		f := base
+		f.lang = lang
+		if err := f.validate(); err != nil {
+			t.Errorf("validate(lang=%s) = %v, want nil", lang, err)
+		}
+	}
+	bad := base
+	bad.lang = "fr"
+	if err := bad.validate(); err == nil {
+		t.Error("validate(lang=fr) = nil, want unsupported language error")
 	}
 }

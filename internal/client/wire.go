@@ -16,6 +16,7 @@ type RequestMeta struct {
 	Branch          string // empty when the scan is not inside a git repository
 	CommitSHA       string // empty when the scan is not inside a git repository
 	DetectedStacks  []string
+	Lang            string             // report/response language; empty omits the field
 	LLM             config.LLMOverride // sent as llmOverride only when LLM.Set() is true
 	MaxPayloadChars int                // effectiveMaxChars; <= 0 selects defaultMaxPayloadChars
 }
@@ -29,6 +30,7 @@ type analysisRequestWire struct {
 	BatchIndex     int              `json:"batchIndex"`
 	TotalBatches   int              `json:"totalBatches"`
 	DetectedStacks []string         `json:"detectedStacks"`
+	Lang           string           `json:"lang,omitempty"`
 	Files          []fileWire       `json:"files"`
 	Manifests      []manifestWire   `json:"manifests"`
 	LLMOverride    *llmOverrideWire `json:"llmOverride,omitempty"`
@@ -88,6 +90,7 @@ func requestFrom(batch domain.AnalysisBatch, meta RequestMeta) analysisRequestWi
 		BatchIndex:     batch.Index,
 		TotalBatches:   batch.Total,
 		DetectedStacks: nonNilStrings(meta.DetectedStacks),
+		Lang:           meta.Lang,
 		Files:          make([]fileWire, 0, len(batch.Files)),
 		Manifests:      make([]manifestWire, 0, len(batch.Manifests)),
 	}

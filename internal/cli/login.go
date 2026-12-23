@@ -23,8 +23,8 @@ If --api-key is omitted, the key is read from a hidden terminal prompt. Use the
 prompt or REDALERT_API_KEY instead of --api-key to keep the key out of shell
 history. The key is never echoed.
 
-Only api_url and saas_api_key are persisted. LLM (BYOK) settings are never
-written to disk.`,
+Only api_url, saas_api_key and an existing lang setting are persisted in
+config.yaml. LLM (BYOK) settings are never written to disk.`,
 		Example: `  redalert auth login
   redalert auth login --api-url https://api.redalertbot.ai`,
 		Args: cobra.NoArgs,

@@ -234,6 +234,40 @@ func TestSubmitLLMOverridePresenceAndAbsence(t *testing.T) {
 	}
 }
 
+func TestSubmitLanguagePresenceAndAbsence(t *testing.T) {
+	tests := []struct {
+		name     string
+		lang     string
+		wantLang string
+		wantKey  bool
+	}{
+		{"absent when lang empty", "", "", false},
+		{"present when lang set", "pt-BR", "pt-BR", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var seen map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.Unmarshal(readRequestBody(t, r), &seen)
+				writeAccepted(w, "")
+			}))
+			defer srv.Close()
+			meta := testMeta()
+			meta.Lang = tt.lang
+			if _, err := newSubmitTestClient(t, srv).Submit(context.Background(), testBatch(), meta); err != nil {
+				t.Fatalf("Submit() error = %v", err)
+			}
+			got, ok := seen["lang"]
+			if ok != tt.wantKey {
+				t.Fatalf("lang present = %v, want %v", ok, tt.wantKey)
+			}
+			if ok && got != tt.wantLang {
+				t.Fatalf("lang = %v, want %q", got, tt.wantLang)
+			}
+		})
+	}
+}
+
 func TestSubmitLocalPayloadTooLargeSkipsNetwork(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -324,6 +358,7 @@ func TestSubmitRetryableStatuses(t *testing.T) {
 		{"429 with invalid header", http.StatusTooManyRequests, "soon", 0},
 		{"500 server error", http.StatusInternalServerError, "", 0},
 		{"503 unavailable", http.StatusServiceUnavailable, "", 0},
+		{"503 with Retry-After seconds", http.StatusServiceUnavailable, "3", 3 * time.Second},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -436,14 +471,16 @@ func TestSubmitGzipAboveThreshold(t *testing.T) {
 	}
 }
 
-func TestSubmitBelowThresholdAndNoCompression(t *testing.T) {
+func TestSubmitGzipByDefaultAndNoCompression(t *testing.T) {
 	tests := []struct {
-		name  string
-		batch domain.AnalysisBatch
-		opts  Options
+		name         string
+		batch        domain.AnalysisBatch
+		opts         Options
+		wantEncoding string
 	}{
-		{"below threshold sends plain", testBatch(), Options{}},
-		{"DisableCompression sends plain above threshold", largeBatch(200), Options{DisableCompression: true}},
+		{"small payload is gzipped", testBatch(), Options{}, "gzip"},
+		{"large payload is gzipped", largeBatch(200), Options{}, "gzip"},
+		{"DisableCompression sends plain", largeBatch(200), Options{DisableCompression: true}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -463,11 +500,11 @@ func TestSubmitBelowThresholdAndNoCompression(t *testing.T) {
 			if _, err := c.Submit(context.Background(), tt.batch, testMeta()); err != nil {
 				t.Fatalf("Submit() error = %v", err)
 			}
-			if gotEncoding != "" {
-				t.Fatalf("Content-Encoding = %q, want none", gotEncoding)
+			if gotEncoding != tt.wantEncoding {
+				t.Fatalf("Content-Encoding = %q, want %q", gotEncoding, tt.wantEncoding)
 			}
 			if !json.Valid(gotBody) {
-				t.Fatal("plain body is not valid JSON")
+				t.Fatal("decoded body is not valid JSON")
 			}
 		})
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -12,6 +13,8 @@ import (
 	"sort"
 	"strings"
 )
+
+const maxControlFileBytes = 1 << 20
 
 // loadIgnoreMatcher builds the matcher from the built-in defaults, Git's
 // standard ignore sources and the workspace .gitignore/.redalertignore files.
@@ -38,7 +41,7 @@ func loadIgnoreSources(ctx context.Context, fsys fs.FS, root string) ([]ignoreSo
 
 	globalPath := globalExcludesPath(ctx, root)
 	if globalPath != "" {
-		content, ok, err := readOSOptional(globalPath)
+		content, ok, err := readRegularOSLimited(globalPath)
 		if err != nil {
 			return nil, fmt.Errorf("scanner: read global excludes %s: %w", globalPath, err)
 		}
@@ -55,7 +58,7 @@ func loadIgnoreSources(ctx context.Context, fsys fs.FS, root string) ([]ignoreSo
 		pre = append(pre, ignoreSource{name: ".git/info/exclude", content: infoContent})
 	}
 
-	rootGitignore, hasRootGitignore, err := readFSOptional(fsys, ".gitignore")
+	rootGitignore, hasRootGitignore, err := readWorkspaceOptional(fsys, root, ".gitignore")
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +66,7 @@ func loadIgnoreSources(ctx context.Context, fsys fs.FS, root string) ([]ignoreSo
 		pre = append(pre, ignoreSource{name: ".gitignore", content: rootGitignore})
 	}
 
-	rootRedalert, hasRootRedalert, err := readFSOptional(fsys, ".redalertignore")
+	rootRedalert, hasRootRedalert, err := readWorkspaceOptional(fsys, root, ".redalertignore")
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +117,7 @@ func loadIgnoreSources(ctx context.Context, fsys fs.FS, root string) ([]ignoreSo
 
 	sources := append([]ignoreSource(nil), pre[:len(pre)-boolToInt(hasRootRedalert)]...)
 	for _, p := range nestedGitignores {
-		content, ok, err := readFSOptional(fsys, p)
+		content, ok, err := readWorkspaceOptional(fsys, root, p)
 		if err != nil || !ok {
 			if err != nil {
 				return nil, err
@@ -127,7 +130,7 @@ func loadIgnoreSources(ctx context.Context, fsys fs.FS, root string) ([]ignoreSo
 		sources = append(sources, ignoreSource{name: ".redalertignore", content: rootRedalert})
 	}
 	for _, p := range nestedRedalertignores {
-		content, ok, err := readFSOptional(fsys, p)
+		content, ok, err := readWorkspaceOptional(fsys, root, p)
 		if err != nil || !ok {
 			if err != nil {
 				return nil, err
@@ -172,28 +175,64 @@ func ignorePathDepth(p string) int {
 // Git metadata directory exists. When .git is a gitdir pointer file (worktree
 // or submodule), the real Git directory and its commondir are resolved first.
 func gitInfoExclude(fsys fs.FS, root string) (string, bool, error) {
-	info, err := fs.Stat(fsys, ".git")
+	if root == "" {
+		info, err := fs.Stat(fsys, ".git")
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("scanner: stat .git: %w", err)
+		}
+		if !info.IsDir() {
+			return "", false, nil
+		}
+		content, ok, err := readFSLimited(fsys, ".git/info/exclude")
+		if err != nil {
+			return "", false, fmt.Errorf("scanner: read git info/exclude: %w", err)
+		}
+		return content, ok, nil
+	}
+
+	root = filepath.Clean(root)
+	gitPath := filepath.Join(root, ".git")
+	if !pathWithinRoot(root, gitPath) {
+		return "", false, nil
+	}
+	info, err := os.Lstat(gitPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("scanner: stat .git: %w", err)
 	}
+	if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
+		return "", false, nil
+	}
 	if info.IsDir() {
-		return readFSOptional(fsys, ".git/info/exclude")
+		content, ok, err := readRegularOSLimited(filepath.Join(gitPath, "info", "exclude"))
+		if err != nil {
+			return "", false, fmt.Errorf("scanner: read git info/exclude: %w", err)
+		}
+		return content, ok, nil
 	}
 
-	pointer, err := fs.ReadFile(fsys, ".git")
+	pointer, ok, err := readRegularOSLimited(gitPath)
 	if err != nil {
 		return "", false, fmt.Errorf("scanner: read .git: %w", err)
 	}
-	gitDir := resolveGitDir(string(pointer), root)
-	if gitDir == "" {
+	if !ok {
+		return "", false, nil
+	}
+	gitDir := resolveGitDir(pointer, root)
+	if gitDir == "" || !pathWithinRoot(root, gitDir) {
+		return "", false, nil
+	}
+	if gitDirInfo, err := os.Lstat(gitDir); err != nil || gitDirInfo.Mode()&os.ModeSymlink != 0 || !gitDirInfo.IsDir() {
 		return "", false, nil
 	}
 
 	commonDir := gitDir
-	common, ok, err := readOSOptional(filepath.Join(gitDir, "commondir"))
+	common, ok, err := readRegularOSLimited(filepath.Join(gitDir, "commondir"))
 	if err != nil {
 		return "", false, fmt.Errorf("scanner: read git commondir: %w", err)
 	}
@@ -203,11 +242,18 @@ func gitInfoExclude(fsys fs.FS, root string) (string, bool, error) {
 			if !filepath.IsAbs(target) {
 				target = filepath.Join(gitDir, target)
 			}
-			commonDir = filepath.Clean(target)
+			target = filepath.Clean(target)
+			if !pathWithinRoot(root, target) {
+				return "", false, nil
+			}
+			if commonInfo, err := os.Lstat(target); err != nil || commonInfo.Mode()&os.ModeSymlink != 0 || !commonInfo.IsDir() {
+				return "", false, nil
+			}
+			commonDir = target
 		}
 	}
 
-	content, ok, err := readOSOptional(filepath.Join(commonDir, "info", "exclude"))
+	content, ok, err := readRegularOSLimited(filepath.Join(commonDir, "info", "exclude"))
 	if err != nil {
 		return "", false, fmt.Errorf("scanner: read git info/exclude: %w", err)
 	}
@@ -215,13 +261,17 @@ func gitInfoExclude(fsys fs.FS, root string) (string, bool, error) {
 		return content, true, nil
 	}
 	if commonDir != gitDir {
-		return readOSOptional(filepath.Join(gitDir, "info", "exclude"))
+		content, ok, err = readRegularOSLimited(filepath.Join(gitDir, "info", "exclude"))
+		if err != nil {
+			return "", false, fmt.Errorf("scanner: read git info/exclude: %w", err)
+		}
+		return content, ok, nil
 	}
 	return "", false, nil
 }
 
 // resolveGitDir parses the "gitdir: <path>" pointer stored in a .git file and
-// resolves relative targets against root.
+// resolves relative targets against root. Targets outside root are rejected.
 func resolveGitDir(content, root string) string {
 	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(raw)
@@ -238,7 +288,11 @@ func resolveGitDir(content, root string) string {
 			}
 			target = filepath.Join(root, target)
 		}
-		return filepath.Clean(target)
+		target = filepath.Clean(target)
+		if root != "" && !pathWithinRoot(root, target) {
+			return ""
+		}
+		return target
 	}
 	return ""
 }
@@ -268,12 +322,9 @@ func gitConfigExcludesFile(ctx context.Context, root string) string {
 	if err != nil {
 		return ""
 	}
-	args := make([]string, 0, 5)
-	if root != "" {
-		args = append(args, "-C", root)
-	}
-	args = append(args, "config", "--path", "--get", "core.excludesFile")
-	cmd := exec.CommandContext(ctx, bin, args...)
+	// Query only the user's global configuration so a malicious repository
+	// cannot point core.excludesFile at arbitrary files on the host.
+	cmd := exec.CommandContext(ctx, bin, "config", "--global", "--path", "--get", "core.excludesFile")
 	cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.Output()
 	if err != nil {
@@ -289,28 +340,94 @@ func gitConfigExcludesFile(ctx context.Context, root string) string {
 	return filepath.Clean(p)
 }
 
-// readFSOptional reads a file from fsys, reporting missing files as absent
-// rather than as an error.
-func readFSOptional(fsys fs.FS, name string) (string, bool, error) {
-	data, err := fs.ReadFile(fsys, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", false, nil
+// readWorkspaceOptional reads a workspace-relative control file from fsys,
+// enforcing Lstat-regular containment within root when a real root is known.
+func readWorkspaceOptional(fsys fs.FS, root, rel string) (string, bool, error) {
+	if root == "" {
+		content, ok, err := readFSLimited(fsys, rel)
+		if err != nil {
+			return "", false, fmt.Errorf("scanner: read %s: %w", rel, err)
+		}
+		return content, ok, nil
 	}
+	full := filepath.Join(filepath.Clean(root), filepath.FromSlash(rel))
+	content, ok, err := readContainedOSLimited(root, full)
 	if err != nil {
-		return "", false, fmt.Errorf("scanner: read %s: %w", name, err)
+		return "", false, fmt.Errorf("scanner: read %s: %w", rel, err)
 	}
-	return string(data), true, nil
+	return content, ok, nil
 }
 
-// readOSOptional reads a file from the host filesystem, reporting missing files
-// as absent rather than as an error.
-func readOSOptional(name string) (string, bool, error) {
-	data, err := os.ReadFile(name)
+// readFSLimited reads a regular file from fsys capped at maxControlFileBytes.
+func readFSLimited(fsys fs.FS, name string) (string, bool, error) {
+	f, err := fsys.Open(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", false, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", false, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxControlFileBytes))
+	if err != nil {
+		return "", false, err
+	}
 	return string(data), true, nil
+}
+
+// readContainedOSLimited reads name only when it resolves inside root.
+func readContainedOSLimited(root, name string) (string, bool, error) {
+	if !pathWithinRoot(root, name) {
+		return "", false, nil
+	}
+	return readRegularOSLimited(name)
+}
+
+// readRegularOSLimited reads a regular, non-symlink file capped at 1 MiB.
+func readRegularOSLimited(name string) (string, bool, error) {
+	info, err := os.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", false, nil
+	}
+	f, err := os.Open(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxControlFileBytes))
+	if err != nil {
+		return "", false, err
+	}
+	return string(data), true, nil
+}
+
+// pathWithinRoot reports whether candidate stays inside root after cleaning.
+func pathWithinRoot(root, candidate string) bool {
+	if root == "" || candidate == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(candidate))
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }

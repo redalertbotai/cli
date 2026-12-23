@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,8 +30,10 @@ const (
 	flagStaged          = "staged"
 	flagFailOn          = "fail-on"
 	flagFormat          = "format"
+	flagLang            = "lang"
 	flagOut             = "out"
 	flagMaxPayloadChars = "max-payload-chars"
+	flagMaxBatchChars   = "max-batch-chars"
 	flagLLMBaseURL      = "llm-base-url"
 	flagLLMAPIKey       = "llm-api-key"
 	flagLLMModel        = "llm-model"
@@ -45,7 +48,9 @@ const (
 	defaultScanPath              = "."
 	defaultFailOn                = "high"
 	defaultFormat                = "terminal"
-	defaultMaxPayloadChars int64 = 500000
+	defaultMaxPayloadChars int64 = 250000
+	defaultMaxBatchChars   int64 = 250000
+	batchPayloadMargin           = 0.85
 	defaultConcurrency           = 3
 	minConcurrency               = 1
 	maxConcurrency               = 10
@@ -123,23 +128,28 @@ func noColorRequested(getenv config.EnvFunc) bool {
 
 // scanFlags holds the raw values of the scan flags.
 type scanFlags struct {
-	path            string
-	diff            string
-	diffSet         bool
-	staged          bool
-	failOn          string
-	format          string
-	out             string
-	apiURL          string
-	maxPayloadChars int64
-	llm             config.LLMOverride
-	dryRun          bool
-	noColor         bool
-	concurrency     int
-	concurrencySet  bool
-	pollTimeout     time.Duration
-	yes             bool
-	noCompression   bool
+	path               string
+	diff               string
+	diffSet            bool
+	staged             bool
+	failOn             string
+	format             string
+	lang               string
+	langSet            bool
+	out                string
+	apiURL             string
+	maxPayloadChars    int64
+	maxPayloadCharsSet bool
+	maxBatchChars      int64
+	maxBatchCharsSet   bool
+	llm                config.LLMOverride
+	dryRun             bool
+	noColor            bool
+	concurrency        int
+	concurrencySet     bool
+	pollTimeout        time.Duration
+	yes                bool
+	noCompression      bool
 }
 
 // newScanCommand returns the `scan` subcommand.
@@ -179,6 +189,9 @@ The API key is kept in memory for the invocation and is never persisted.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			f.diffSet = cmd.Flags().Changed(flagDiff)
 			f.concurrencySet = cmd.Flags().Changed(flagConcurrency)
+			f.langSet = cmd.Flags().Changed(flagLang)
+			f.maxPayloadCharsSet = cmd.Flags().Changed(flagMaxPayloadChars)
+			f.maxBatchCharsSet = cmd.Flags().Changed(flagMaxBatchChars)
 			return runScan(cmd, deps, f)
 		},
 		// The root command reports errors and usage once, after redaction.
@@ -192,9 +205,11 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.BoolVar(&f.staged, flagStaged, false, "scan only files staged in the git index")
 	flags.StringVar(&f.failOn, flagFailOn, defaultFailOn, "lowest severity that makes the command fail: critical, high, medium, low or none")
 	flags.StringVar(&f.format, flagFormat, defaultFormat, "report format: terminal, markdown, json or sarif; terminal only for --dry-run")
+	flags.StringVar(&f.lang, flagLang, domain.DefaultLanguage, "report language: en or pt-BR (pt is normalized to pt-BR)")
 	flags.StringVar(&f.out, flagOut, "", "write the report to this file instead of stdout")
 	flags.StringVar(&f.apiURL, flagAPIURL, "", "Red Alert Bot API base URL (HTTPS, or localhost for tests)")
-	flags.Int64Var(&f.maxPayloadChars, flagMaxPayloadChars, defaultMaxPayloadChars, "maximum serialized JSON characters per analysis batch, including the request envelope, JSON escaping and array separators; files that exceed it alone are skipped with reason batch_budget_exceeded")
+	flags.Int64Var(&f.maxPayloadChars, flagMaxPayloadChars, defaultMaxPayloadChars, "maximum serialized JSON characters per analysis batch, including the request envelope, JSON escaping and array separators")
+	flags.Int64Var(&f.maxBatchChars, flagMaxBatchChars, 0, "explicit per-batch character budget; overrides the dynamic API limit only when lower (or when the API limit is unavailable); env REDALERT_MAX_BATCH_CHARS")
 	flags.StringVar(&f.llm.BaseURL, flagLLMBaseURL, "", "BYOK LLM base URL; requires --llm-api-key and --llm-model")
 	flags.StringVar(&f.llm.APIKey, flagLLMAPIKey, "", "BYOK LLM API key, kept in memory only; requires --llm-base-url and --llm-model")
 	flags.StringVar(&f.llm.Model, flagLLMModel, "", "BYOK LLM model name; requires --llm-base-url and --llm-api-key")
@@ -213,8 +228,28 @@ The API key is kept in memory for the invocation and is never persisted.`,
 // runScan validates the flags, resolves configuration (including the BYOK
 // all-or-none rule) and then runs the requested action.
 func runScan(cmd *cobra.Command, deps scanDeps, f scanFlags) error {
+	activeRedactor, ok := redactorFromContext(cmd.Context())
+	if !ok {
+		activeRedactor = newRedactorFromEnv()
+		cmd.SetContext(withRedactor(cmd.Context(), activeRedactor))
+	}
+	var envLLMKey string
+	if deps.getenv != nil {
+		envLLMKey = deps.getenv(config.LLMAPIKeyEnvVar)
+	}
+	activeRedactor.AddSecrets(f.llm.APIKey, envLLMKey)
+
 	if err := f.validate(); err != nil {
 		return err
+	}
+	if f.maxBatchChars == 0 && deps.getenv != nil {
+		if raw := strings.TrimSpace(deps.getenv(config.MaxBatchCharsEnvVar)); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || n <= 0 {
+				return fmt.Errorf("invalid %s %q: must be a positive integer", config.MaxBatchCharsEnvVar, raw)
+			}
+			f.maxBatchChars = n
+		}
 	}
 	// BYOK and config resolution run first, so a partial override fails before any scan action.
 	resolved, err := resolveScanConfig(f, deps.getenv)
@@ -246,8 +281,9 @@ func runDryScan(cmd *cobra.Command, f scanFlags, scope domain.ScanScope, baseRef
 		return fmt.Errorf("scan workspace: %w", err)
 	}
 	logger := LoggerFrom(cmd.Context())
+	dryBudget := f.dryRunBudget()
 	plan, err := slicer.Slice(cmd.Context(), result, slicer.PackOptions{
-		MaxPayloadChars: int(f.maxPayloadChars),
+		MaxPayloadChars: int(dryBudget),
 		Root:            f.path,
 		Logger:          logger,
 	})
@@ -259,7 +295,7 @@ func runDryScan(cmd *cobra.Command, f scanFlags, scope domain.ScanScope, baseRef
 		"skipped", len(plan.Skipped),
 		"chars", plan.TotalChars,
 	)
-	return writeDryRunReport(cmd, f.out, result, plan, f.maxPayloadChars)
+	return writeDryRunReport(cmd, f.out, result, plan, dryBudget)
 }
 
 // runSubmitScan scans the workspace, submits every batch, and prints the summary.
@@ -294,9 +330,19 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 			c = c.WithConcurrency(1)
 		}
 	}
-	maxChars := f.maxPayloadChars
-	if status.MaxPayloadChars > 0 && int64(status.MaxPayloadChars) < maxChars {
-		maxChars = int64(status.MaxPayloadChars)
+	// Prefer the generic runtime ingress snapshot when available (older
+	// backends may 404); its maxDiffChars (with a safety margin under
+	// maxPayloadChars) sets the dynamic per-batch budget. 250000 is only the
+	// fallback when the endpoint is unavailable or omits maxDiffChars.
+	limitsCtx, cancelLimits := context.WithTimeout(ctx, authStatusTimeout)
+	limits, limitsErr := c.CheckIngressLimits(limitsCtx)
+	cancelLimits()
+	limitsOK := limitsErr == nil
+	maxChars := resolveBatchChars(int64(status.MaxPayloadChars), limits, limitsOK, f.maxBatchChars, f.maxPayloadChars, f.maxPayloadCharsSet)
+	if limitsErr != nil {
+		logger.Debug("ingress limits unavailable; using fallback batch budget", "fallback", maxChars)
+	} else {
+		logger.Debug("ingress limits resolved", "max_diff_chars", limits.MaxDiffChars, "max_payload_chars", limits.MaxPayloadChars, "batch_chars", maxChars)
 	}
 
 	result, err := scanner.Scan(ctx, scanner.ScanOptions{
@@ -313,6 +359,7 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		Branch:          deps.git.CurrentBranch(ctx, f.path),
 		CommitSHA:       deps.git.HeadSHA(ctx, f.path),
 		DetectedStacks:  stackNames(result.Stacks),
+		Lang:            resolved.Lang,
 		LLM:             resolved.LLM,
 		MaxPayloadChars: int(maxChars),
 	}
@@ -365,12 +412,15 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		Duration:  clk.Now().Sub(start),
 	})
 
+	activeRedactor, _ := redactorFromContext(ctx)
 	renderer, err := report.NewRenderer(f.format, report.RenderOptions{
 		Color:       f.out == "" && isTerminalWriter(cmd.OutOrStdout()) && !f.noColor && !noColorRequested(deps.getenv),
 		NoColor:     f.noColor || noColorRequested(deps.getenv),
 		IsOut:       f.out != "",
 		Version:     Version,
 		GeneratedAt: clk.Now().UTC(),
+		Lang:        resolved.Lang,
+		Redactor:    activeRedactor,
 	})
 	if err != nil {
 		return fmt.Errorf("select report renderer: %w", err)
@@ -474,31 +524,65 @@ func renderReport(cmd *cobra.Command, out string, renderer report.Renderer, cons
 	if out == "" {
 		return renderer.Render(cmd.OutOrStdout(), consolidated)
 	}
-
-	if dir := filepath.Dir(out); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create report directory: %w", err)
+	if err := writeReportFileAtomic(out, func(w io.Writer) error {
+		if err := renderer.Render(w, consolidated); err != nil {
+			return fmt.Errorf("render report: %w", err)
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	file, err := os.OpenFile(out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	fmt.Fprintf(cmd.ErrOrStderr(), "Report saved to %s\n", out)
+	return nil
+}
+
+// writeReportFileAtomic writes a report to out without following symlinks and
+// replaces the destination atomically via CreateTemp + Rename in its directory.
+func writeReportFileAtomic(out string, write func(io.Writer) error) error {
+	if info, err := os.Lstat(out); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write report to symlink %s", out)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("report path %s is not a regular file", out)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat report file: %w", err)
+	}
+
+	dir := filepath.Dir(out)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create report directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".redalert-report-*.tmp")
 	if err != nil {
-		return fmt.Errorf("open report file: %w", err)
+		return fmt.Errorf("create temporary report: %w", err)
 	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = file.Close()
-		}
-	}()
-
-	if err := renderer.Render(file, consolidated); err != nil {
-		return fmt.Errorf("render report: %w", err)
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
 	}
-	if err := file.Close(); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("restrict report permissions: %w", err)
+	}
+	if err := write(tmp); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync report file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
 		return fmt.Errorf("close report file: %w", err)
 	}
-	closed = true
-	fmt.Fprintf(cmd.ErrOrStderr(), "Report saved to %s\n", out)
+	if err := os.Rename(tmpName, out); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("replace report file: %w", err)
+	}
 	return nil
 }
 
@@ -541,11 +625,24 @@ func (f scanFlags) validate() error {
 	if !slices.Contains(supportedFormats, f.format) {
 		return fmt.Errorf("unsupported --%s %q: want terminal, markdown, json or sarif", flagFormat, f.format)
 	}
+	lang := f.lang
+	if lang == "" {
+		lang = domain.DefaultLanguage
+	}
+	if _, err := domain.NormalizeLanguage(lang); err != nil {
+		return fmt.Errorf("invalid --%s %q: want en or pt-BR (pt is accepted as an alias)", flagLang, f.lang)
+	}
 	if f.dryRun && f.format != formatTerminal {
 		return fmt.Errorf("--%s %s is not available with --%s; use terminal", flagFormat, f.format, flagDryRun)
 	}
 	if f.maxPayloadChars <= 0 {
 		return fmt.Errorf("--%s must be positive, got %d", flagMaxPayloadChars, f.maxPayloadChars)
+	}
+	if f.maxBatchCharsSet && f.maxBatchChars <= 0 {
+		return fmt.Errorf("--%s must be positive, got %d", flagMaxBatchChars, f.maxBatchChars)
+	}
+	if f.maxBatchChars < 0 {
+		return fmt.Errorf("--%s must be positive, got %d", flagMaxBatchChars, f.maxBatchChars)
 	}
 	if f.concurrency < minConcurrency || f.concurrency > maxConcurrency {
 		return fmt.Errorf("--%s must be between %d and %d, got %d", flagConcurrency, minConcurrency, maxConcurrency, f.concurrency)
@@ -557,6 +654,82 @@ func (f scanFlags) validate() error {
 		return fmt.Errorf("--%s requires a base ref", flagDiff)
 	}
 	return nil
+}
+
+// dryRunBudget returns the offline per-batch budget. Without an explicit
+// --max-batch-chars/--max-payload-chars it uses the 250000 fallback.
+func (f scanFlags) dryRunBudget() int64 {
+	budget := f.maxPayloadChars
+	if budget <= 0 {
+		budget = defaultMaxBatchChars
+	}
+	if f.maxBatchChars > 0 {
+		budget = f.maxBatchChars
+		if f.maxPayloadCharsSet && f.maxPayloadChars > 0 && f.maxPayloadChars < budget {
+			budget = f.maxPayloadChars
+		}
+	}
+	if budget <= 0 {
+		budget = defaultMaxBatchChars
+	}
+	return budget
+}
+
+// resolveBatchChars computes the effective per-batch character budget from
+// the server-reported ceilings, the runtime ingress limits and the explicit
+// --max-batch-chars/env override. maxDiffChars is bounded by 85% of
+// maxPayloadChars; 250000 is used only when the ingress endpoint is
+// unavailable or omits maxDiffChars.
+func resolveBatchChars(authMaxPayload int64, limits domain.IngressLimits, limitsOK bool, override, payloadCap int64, payloadCapSet bool) int64 {
+	apiMaxPayload := int64(0)
+	if authMaxPayload > 0 {
+		apiMaxPayload = authMaxPayload
+	}
+	if limitsOK && limits.MaxPayloadChars > 0 {
+		if apiMaxPayload == 0 || int64(limits.MaxPayloadChars) < apiMaxPayload {
+			apiMaxPayload = int64(limits.MaxPayloadChars)
+		}
+	}
+	apiCeiling := int64(0)
+	if limitsOK && limits.MaxDiffChars > 0 {
+		apiCeiling = int64(limits.MaxDiffChars)
+		if apiMaxPayload > 0 {
+			margin := int64(float64(apiMaxPayload) * batchPayloadMargin)
+			if margin <= 0 {
+				margin = 1
+			}
+			if margin < apiCeiling {
+				apiCeiling = margin
+			}
+		}
+	}
+	var budget int64
+	switch {
+	case override > 0:
+		budget = override
+		if apiCeiling > 0 && apiCeiling < budget {
+			budget = apiCeiling
+		} else if apiCeiling == 0 && apiMaxPayload > 0 && apiMaxPayload < budget {
+			budget = apiMaxPayload
+		}
+	case apiCeiling > 0:
+		budget = apiCeiling
+	default:
+		budget = defaultMaxBatchChars
+		if apiMaxPayload > 0 && apiMaxPayload < budget {
+			budget = apiMaxPayload
+		}
+	}
+	if payloadCapSet && payloadCap > 0 && payloadCap < budget {
+		budget = payloadCap
+	}
+	if budget > int64(client.MaxUncompressedPayloadBytes) {
+		budget = int64(client.MaxUncompressedPayloadBytes)
+	}
+	if budget <= 0 {
+		budget = defaultMaxBatchChars
+	}
+	return budget
 }
 
 // scope maps the diff and staged flags to a scan scope and base ref.
@@ -573,20 +746,11 @@ func (f scanFlags) scope() (domain.ScanScope, string) {
 
 // writeDryRunReport renders result to stdout, or to out when it is set. The
 // file is created with owner-only permissions.
-func writeDryRunReport(cmd *cobra.Command, out string, result domain.ScanResult, plan domain.BatchPlan, maxPayloadChars int64) (err error) {
+func writeDryRunReport(cmd *cobra.Command, out string, result domain.ScanResult, plan domain.BatchPlan, maxPayloadChars int64) error {
 	if out == "" {
 		return renderDryRun(cmd.OutOrStdout(), result, plan, maxPayloadChars)
 	}
-
-	file, err := os.OpenFile(out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("open report file: %w", err)
-	}
-	defer func() {
-		if closeErr := file.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("close report file: %w", closeErr)
-		}
-	}()
-
-	return renderDryRun(file, result, plan, maxPayloadChars)
+	return writeReportFileAtomic(out, func(w io.Writer) error {
+		return renderDryRun(w, result, plan, maxPayloadChars)
+	})
 }

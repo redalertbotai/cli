@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/redalertbotai/cli/internal/config"
 	"github.com/redalertbotai/cli/internal/domain"
 )
 
@@ -59,7 +60,8 @@ include source code or credentials.`,
 		SilenceUsage:  true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			logger := newLogger(cmd.ErrOrStderr(), logLevel(verbose, quiet), redactor)
-			cmd.SetContext(withLogger(cmd.Context(), logger))
+			ctx := withRedactor(cmd.Context(), redactor)
+			cmd.SetContext(withLogger(ctx, logger))
 			return nil
 		},
 	}
@@ -101,7 +103,29 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 // newRedactorFromEnv builds a Redactor that masks the values of the API key
 // environment variables in addition to the built-in key/header patterns.
 func newRedactorFromEnv() *domain.Redactor {
-	return domain.NewRedactor(os.Getenv("REDALERT_API_KEY"), os.Getenv("SAAS_API_KEY"))
+	return domain.NewRedactor(
+		os.Getenv("REDALERT_API_KEY"),
+		os.Getenv("SAAS_API_KEY"),
+		os.Getenv(config.LLMAPIKeyEnvVar),
+	)
+}
+
+type redactorKey struct{}
+
+func withRedactor(ctx context.Context, redactor *domain.Redactor) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, redactorKey{}, redactor)
+}
+
+// redactorFromContext returns the redactor installed by the root command.
+func redactorFromContext(ctx context.Context) (*domain.Redactor, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	redactor, ok := ctx.Value(redactorKey{}).(*domain.Redactor)
+	return redactor, ok && redactor != nil
 }
 
 // reportError prints err to w after redaction and returns an error whose

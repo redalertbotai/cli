@@ -94,7 +94,7 @@ func TestScanDryRunPrintsOnlyPathsAndSizes(t *testing.T) {
 	if strings.Contains(run.stdout, testKey) {
 		t.Fatalf("dry-run output leaked a secret")
 	}
-	for _, want := range []string{"Dry run: no network requests were made.", "Scope: full", "main.go", "go.mod", "Skipped files:", "sensitive"} {
+	for _, want := range []string{"Dry run: no network requests were made.", "Scope: full", "budget: 250000 chars per batch", "main.go", "go.mod", "Skipped files:", "sensitive"} {
 		if !strings.Contains(run.stdout, want) {
 			t.Errorf("dry-run output missing %q:\n%s", want, run.stdout)
 		}
@@ -298,7 +298,7 @@ func TestRenderDryRunListsBatchesWithoutSourceContent(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := renderDryRun(&buf, result, plan, 500000); err != nil {
+	if err := renderDryRun(&buf, result, plan, 250000); err != nil {
 		t.Fatalf("renderDryRun: %v", err)
 	}
 	out := buf.String()
@@ -362,5 +362,96 @@ func TestRenderReportWritesOutFile(t *testing.T) {
 	}
 	if len(data) == 0 {
 		t.Fatal("out file is empty")
+	}
+}
+
+func TestResolveBatchCharsDynamicLimitsAndOverride(t *testing.T) {
+	tests := []struct {
+		name          string
+		authMax       int64
+		limits        domain.IngressLimits
+		limitsOK      bool
+		override      int64
+		payloadCap    int64
+		payloadCapSet bool
+		want          int64
+	}{
+		{
+			name:     "ingress unavailable falls back to 250000",
+			authMax:  500000,
+			limitsOK: false,
+			want:     250000,
+		},
+		{
+			name:     "uses maxDiffChars below payload ceiling",
+			authMax:  500000,
+			limitsOK: true,
+			limits:   domain.IngressLimits{MaxDiffChars: 400000, MaxPayloadChars: 500000},
+			want:     400000,
+		},
+		{
+			name:     "keeps 15 percent margin below maxPayloadChars",
+			authMax:  500000,
+			limitsOK: true,
+			limits:   domain.IngressLimits{MaxDiffChars: 500000, MaxPayloadChars: 400000},
+			want:     340000,
+		},
+		{
+			name:     "missing maxDiffChars falls back to 250000 bounded by payload",
+			authMax:  500000,
+			limitsOK: true,
+			limits:   domain.IngressLimits{MaxPayloadChars: 500000},
+			want:     250000,
+		},
+		{
+			name:     "missing maxDiffChars falls back and respects lower payload",
+			authMax:  500000,
+			limitsOK: true,
+			limits:   domain.IngressLimits{MaxPayloadChars: 150000},
+			want:     150000,
+		},
+		{
+			name:     "override lower than API is honored",
+			authMax:  500000,
+			limitsOK: true,
+			limits:   domain.IngressLimits{MaxDiffChars: 400000, MaxPayloadChars: 500000},
+			override: 120000,
+			want:     120000,
+		},
+		{
+			name:     "override above API is capped by API",
+			authMax:  500000,
+			limitsOK: true,
+			limits:   domain.IngressLimits{MaxDiffChars: 400000, MaxPayloadChars: 500000},
+			override: 900000,
+			want:     400000,
+		},
+		{
+			name:          "explicit max-payload-chars caps budget",
+			authMax:       500000,
+			limitsOK:      true,
+			limits:        domain.IngressLimits{MaxDiffChars: 400000, MaxPayloadChars: 500000},
+			payloadCap:    1500,
+			payloadCapSet: true,
+			want:          1500,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := resolveBatchChars(tt.authMax, tt.limits, tt.limitsOK, tt.override, tt.payloadCap, tt.payloadCapSet)
+			if got != tt.want {
+				t.Fatalf("resolveBatchChars = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestScanRejectsInvalidMaxBatchChars(t *testing.T) {
+	root := newScanWorkspace(t)
+	if run := execScan(t, "--dry-run", "--path", root, "--max-batch-chars", "0"); run.err == nil {
+		t.Fatal("expected error for --max-batch-chars 0")
+	}
+	if run := execScan(t, "--dry-run", "--path", root, "--max-batch-chars", "-5"); run.err == nil {
+		t.Fatal("expected error for negative --max-batch-chars")
 	}
 }

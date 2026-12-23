@@ -61,20 +61,31 @@ func TestEncodePayloadCompressesAboveThreshold(t *testing.T) {
 	}
 }
 
-func TestEncodePayloadBelowThresholdIsPlain(t *testing.T) {
+func TestEncodePayloadCompressesSmallBodiesToo(t *testing.T) {
 	c := New(mustURL(t, testBaseURL), testAPIKey, "ua", Options{})
 	p, err := c.encodePayload(testBatch(), testMeta())
 	if err != nil {
 		t.Fatalf("encodePayload() error = %v", err)
 	}
-	if len(p.body) >= compressionMinBytes {
-		t.Fatalf("fixture must be below threshold, got %d bytes", len(p.body))
+	if p.contentEncoding != "gzip" {
+		t.Fatalf("contentEncoding = %q, want gzip", p.contentEncoding)
 	}
-	if p.contentEncoding != "" {
-		t.Fatalf("contentEncoding = %q, want empty below threshold", p.contentEncoding)
+	if !json.Valid(gunzip(t, p.body)) {
+		t.Fatal("decompressed body is not valid JSON")
 	}
-	if !json.Valid(p.body) {
-		t.Fatal("plain body is not valid JSON")
+}
+
+func TestEncodePayloadRejectsAboveAPIUncompressedCeiling(t *testing.T) {
+	c := New(mustURL(t, testBaseURL), testAPIKey, "ua", Options{})
+	// Large enough to exceed the 2,000,000-byte API ceiling while keeping the
+	// local MaxPayloadChars budget higher so the API ceiling is the one tested.
+	batch := largeBatch(70000)
+	meta := testMeta()
+	meta.MaxPayloadChars = MaxUncompressedPayloadBytes + 1000
+	_, err := c.encodePayload(batch, meta)
+	var tooLarge *domain.PayloadTooLargeError
+	if !errors.As(err, &tooLarge) || !tooLarge.Local || tooLarge.MaxPayloadChars != MaxUncompressedPayloadBytes {
+		t.Fatalf("error = %v, want local limit %d", err, MaxUncompressedPayloadBytes)
 	}
 }
 
@@ -119,7 +130,7 @@ func TestEncodePayloadLocalLimitAppliesToUncompressedJSON(t *testing.T) {
 
 func TestEncodePayloadDefaultLimitWhenUnset(t *testing.T) {
 	c := New(mustURL(t, testBaseURL), testAPIKey, "ua", Options{})
-	batch := largeBatch(20000) // roughly 600 KB of JSON, above the 500000 default
+	batch := largeBatch(20000) // roughly 600 KB of JSON, above the 250000 default
 	_, err := c.encodePayload(batch, testMeta())
 	var tooLarge *domain.PayloadTooLargeError
 	if !errors.As(err, &tooLarge) || tooLarge.MaxPayloadChars != defaultMaxPayloadChars {
@@ -137,7 +148,9 @@ func TestEncodePayloadHalfMegabyteBatchBelowNetworkBudget(t *testing.T) {
 	b := testBatch()
 	b.Files[0].Content = []byte(sb.String())
 	c := New(mustURL(t, testBaseURL), testAPIKey, "ua", Options{})
-	p, err := c.encodePayload(b, testMeta())
+	meta := testMeta()
+	meta.MaxPayloadChars = 500000
+	p, err := c.encodePayload(b, meta)
 	if err != nil {
 		t.Fatalf("encodePayload() error = %v", err)
 	}

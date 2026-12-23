@@ -99,7 +99,7 @@ type jsonError struct {
 // Render writes the report as two-space indented JSON followed by a newline.
 // Output is deterministic for a given input and GeneratedAt.
 func (j jsonRenderer) Render(w io.Writer, r domain.ConsolidatedReport) error {
-	doc := buildJSONReport(redactReport(r), j.opts)
+	doc := buildJSONReport(redactReport(r, j.opts.Redactor), j.opts)
 
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")

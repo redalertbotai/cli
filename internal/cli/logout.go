@@ -12,7 +12,7 @@ func newAuthLogoutCommand(deps authDeps) *cobra.Command {
 	return &cobra.Command{
 		Use:   "logout",
 		Short: "Remove the stored API key from the local config",
-		Long: `Remove saas_api_key from ~/.redalert/config.yaml. The api_url setting is kept.
+		Long: `Remove saas_api_key from ~/.redalert/config.yaml. The api_url and lang settings are kept.
 
 REDALERT_API_KEY and --api-key are not stored, so they are not affected.`,
 		Args: cobra.NoArgs,

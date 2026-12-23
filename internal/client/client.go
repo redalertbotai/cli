@@ -17,11 +17,13 @@ import (
 )
 
 const (
-	defaultConcurrency  = 3
-	defaultMaxRetries   = 3
-	defaultMaxRetryWait = 60 * time.Second
-	defaultPollTimeout  = 305 * time.Second
-	defaultUserAgent    = "red-alert-bot-cli"
+	defaultConcurrency           = 3
+	defaultMaxRetries            = 3
+	defaultMaxRetryWait          = 60 * time.Second
+	defaultPollTimeout           = 305 * time.Second
+	defaultHTTPTimeout           = 120 * time.Second
+	defaultResponseHeaderTimeout = 30 * time.Second
+	defaultUserAgent             = "red-alert-bot-cli"
 
 	// maxResponseBytes caps how much of a response body is read or drained.
 	maxResponseBytes = 1 << 20
@@ -166,8 +168,9 @@ func effectiveConcurrency(n int) int {
 }
 
 // newDoer builds the production transport. It clones http.DefaultTransport so
-// proxy and dial settings are kept, then enables HTTP/2 and sets TLS 1.2 as the
-// minimum version.
+// proxy and dial settings are kept, then enables HTTP/2, sets TLS 1.2 as the
+// minimum version, applies request timeouts and rejects redirects that would
+// downgrade HTTPS or move credentials/source payloads to another host.
 func newDoer(concurrency int) *http.Client {
 	var tr *http.Transport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
@@ -177,8 +180,28 @@ func newDoer(concurrency int) *http.Client {
 	}
 	tr.ForceAttemptHTTP2 = true
 	tr.MaxIdleConnsPerHost = concurrency + 1
+	tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
 	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	return &http.Client{Transport: tr}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   defaultHTTPTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("client: too many redirects")
+			}
+			if len(via) == 0 {
+				return nil
+			}
+			original := via[0].URL
+			if original.Scheme == "https" && req.URL.Scheme != "https" {
+				return fmt.Errorf("client: refusing redirect to non-HTTPS scheme %q", req.URL.Scheme)
+			}
+			if !strings.EqualFold(original.Host, req.URL.Host) {
+				return fmt.Errorf("client: refusing cross-host redirect to %s", req.URL.Host)
+			}
+			return nil
+		},
+	}
 }
 
 // newRequest builds a request for path (relative to the base URL) with the

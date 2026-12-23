@@ -84,6 +84,16 @@ type AuthStatus struct {
 	MaxPayloadChars int
 }
 
+// IngressLimits is the effective runtime ingest limit snapshot returned by
+// GET /v1/analysis/ingress-limits. Zero fields mean the server did not report
+// a ceiling for that dimension.
+type IngressLimits struct {
+	MaxDiffChars           int
+	MaxPayloadChars        int
+	MaxRelatedContextItems int
+	MaxRelatedContextChars int
+}
+
 // SubmissionAck is the accepted response of POST /v1/cli/analyses.
 // PollAfter is the server-suggested delay before the first poll.
 type SubmissionAck struct {

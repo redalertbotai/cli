@@ -20,6 +20,10 @@ const (
 	LLMAPIKeyEnvVar = "REDALERT_LLM_API_KEY"
 	// LLMModelEnvVar supplies the in-memory BYOK LLM model name.
 	LLMModelEnvVar = "REDALERT_LLM_MODEL"
+	// LangEnvVar supplies the default report language.
+	LangEnvVar = "REDALERT_LANG"
+	// MaxBatchCharsEnvVar overrides the per-batch character budget.
+	MaxBatchCharsEnvVar = "REDALERT_MAX_BATCH_CHARS"
 )
 
 const (
@@ -31,6 +35,7 @@ const (
 // never hold LLM (BYOK) values: those live in LLMOverride and stay in memory.
 type Config struct {
 	APIURL     string `yaml:"api_url"`
+	Lang       string `yaml:"lang,omitempty"`
 	SaaSAPIKey string `yaml:"saas_api_key,omitempty"`
 }
 
@@ -40,7 +45,7 @@ func (c Config) String() string {
 	if c.SaaSAPIKey != "" {
 		key = "[REDACTED]"
 	}
-	return fmt.Sprintf("Config{APIURL: %q, SaaSAPIKey: %s}", c.APIURL, key)
+	return fmt.Sprintf("Config{APIURL: %q, Lang: %q, SaaSAPIKey: %s}", c.APIURL, c.Lang, key)
 }
 
 // LLMOverride holds ephemeral BYOK settings for a single scan invocation.

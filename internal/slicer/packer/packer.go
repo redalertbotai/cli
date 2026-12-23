@@ -21,12 +21,16 @@ import (
 
 const (
 	// DefaultMaxPayloadChars is used when Options.MaxPayloadChars is <= 0.
-	DefaultMaxPayloadChars = 500000
+	DefaultMaxPayloadChars = 250000
 	// DefaultEnvelopeChars is a conservative allowance for the serialized
 	// request envelope and standard run metadata when Options.EnvelopeChars is
 	// <= 0. Callers that know the request metadata should pass its serialized
 	// cost through Options.EnvelopeChars.
 	DefaultEnvelopeChars = 512
+	// DefaultMaxFilesPerBatch is the API guard ceiling for files per batch.
+	DefaultMaxFilesPerBatch = 200
+	// DefaultMaxManifestsPerBatch is the API guard ceiling for manifests per batch.
+	DefaultMaxManifestsPerBatch = 50
 )
 
 // Options configures the packer.
@@ -37,6 +41,10 @@ type Options struct {
 	// envelope around the files and manifests arrays (request metadata and
 	// per-batch counters). Values <= 0 select DefaultEnvelopeChars.
 	EnvelopeChars int
+	// MaxFiles caps files per batch. Values <= 0 select DefaultMaxFilesPerBatch.
+	MaxFiles int
+	// MaxManifests caps manifests per batch. Values <= 0 select DefaultMaxManifestsPerBatch.
+	MaxManifests int
 }
 
 // languageEcosystems maps a source language to the manifest ecosystems that
@@ -103,6 +111,35 @@ func jsonUpperBound(s string) int {
 	return 6*len(s) + 2
 }
 
+// truncateFileToFit returns a copy of f whose content is the longest prefix
+// that keeps the serialized item cost within remaining. It reports false when
+// even an empty file item does not fit. Truncation is byte-based; JSON
+// marshaling still produces a valid string for any byte prefix.
+func truncateFileToFit(f domain.BatchFile, remaining int) (domain.BatchFile, bool) {
+	costAt := func(n int) int {
+		candidate := f
+		candidate.Content = f.Content[:n]
+		candidate.SizeBytes = int64(n)
+		return fileItemCost(candidate)
+	}
+	if remaining < 0 || costAt(0) > remaining {
+		return f, false
+	}
+	lo, hi := 0, len(f.Content)
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if costAt(mid) <= remaining {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	out := f
+	out.Content = f.Content[:lo]
+	out.SizeBytes = int64(lo)
+	return out, true
+}
+
 // itemCosts caches the exact JSON item cost per path so each body is marshaled
 // once per PackBatches call.
 type itemCosts struct {
@@ -152,8 +189,13 @@ func (c *itemCosts) manifest(m domain.ManifestFile) int {
 // (both directions), visiting neighbours by role precedence then path. A file
 // already placed as a primary member of another group is reused only when it
 // is shared, and then only as context. A group whose files alone exceed the
-// budget is never truncated: its files are listed in plan.Skipped with
-// domain.SkipReasonBatchBudget.
+// budget is truncated to fit the remaining budget and logged by the slicer;
+// only when the envelope plus an empty file item cannot fit is it listed in
+// plan.Skipped with domain.SkipReasonBatchBudget.
+//
+// Per-batch guard ceilings (DefaultMaxFilesPerBatch files and
+// DefaultMaxManifestsPerBatch manifests) are always enforced, and manifests
+// that overflow a capped batch are placed in manifest-only batches.
 //
 // Second, the cohesive groups are consolidated by First-Fit Decreasing
 // bin-packing: larger groups are considered first and placed into the first
@@ -185,6 +227,14 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 	envelope := opts.EnvelopeChars
 	if envelope <= 0 {
 		envelope = DefaultEnvelopeChars
+	}
+	maxFiles := opts.MaxFiles
+	if maxFiles <= 0 {
+		maxFiles = DefaultMaxFilesPerBatch
+	}
+	maxManifests := opts.MaxManifests
+	if maxManifests <= 0 {
+		maxManifests = DefaultMaxManifestsPerBatch
 	}
 
 	byPath := make(map[string]domain.SourceFile, len(files))
@@ -226,9 +276,19 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		}
 		bf := batchFileFrom(f, roleOf(p))
 		if envelope+costs.file(bf) > budget {
-			oversized[p] = true
-			skipped = append(skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonBatchBudget})
-			continue
+			// A single file that cannot fit is truncated to the remaining
+			// budget instead of being silently discarded. The original content
+			// stays untouched in the scan result; only this batch item shrinks.
+			kept, fit := truncateFileToFit(bf, budget-envelope)
+			if !fit {
+				oversized[p] = true
+				skipped = append(skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonBatchBudget})
+				continue
+			}
+			f.Content = kept.Content
+			f.SizeBytes = int64(len(kept.Content))
+			byPath[p] = f
+			costs.files[p] = fileItemCost(kept)
 		}
 		seeds = append(seeds, p)
 	}
@@ -240,7 +300,7 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		if assigned[seed] {
 			continue
 		}
-		b := newBatchBuilder(budget, envelope, costs)
+		b := newBatchBuilder(budget, envelope, costs, maxFiles, maxManifests)
 		b.addBatchFile(batchFileFrom(byPath[seed], roleOf(seed)))
 		assigned[seed] = true
 
@@ -255,7 +315,19 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 				if _, ok := byPath[nb]; !ok {
 					continue
 				}
-				if assigned[nb] && roleOf(nb) != domain.RoleShared {
+				if assigned[nb] {
+					// Reuse an already assigned shared helper only as direct
+					// context, and never enqueue it again: traversing through it
+					// would bridge unrelated components and duplicate most of
+					// the repository across every batch. Helpers imported by a
+					// single file belong to that file's group only.
+					if roleOf(nb) != domain.RoleShared || g.ImportedBy(nb) < 2 {
+						continue
+					}
+					nbFile := batchFileFrom(byPath[nb], roleOf(nb))
+					if b.fits(nbFile) {
+						b.addBatchFile(nbFile)
+					}
 					continue
 				}
 				nbFile := batchFileFrom(byPath[nb], roleOf(nb))
@@ -279,26 +351,9 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		candidateManifests = append(candidateManifests, m)
 	}
 
-	bins, groupSkipped := packGroupsFFD(builders, budget, envelope, costs, candidateManifests)
+	bins, groupSkipped := packGroupsFFD(builders, budget, envelope, costs, candidateManifests, maxFiles, maxManifests)
 	skipped = append(skipped, groupSkipped...)
-
-	attached := map[string]bool{}
-	for _, b := range bins {
-		for _, m := range b.manifests {
-			attached[m.Path] = true
-		}
-	}
-	for _, m := range candidateManifests {
-		if attached[m.Path] {
-			continue
-		}
-		for _, b := range bins {
-			if manifestAppliesToBatch(b, m) {
-				skipped = append(skipped, domain.SkippedFile{Path: m.Path, Reason: domain.SkipReasonBatchBudget})
-				break
-			}
-		}
-	}
+	bins = attachOverflowManifests(bins, budget, envelope, costs, candidateManifests, maxFiles, maxManifests)
 
 	return finalize(bins, skipped), nil
 }
@@ -342,11 +397,11 @@ type packGroup struct {
 // packGroupsFFD runs the First-Fit Decreasing consolidation over the cohesive
 // groups. Groups are ordered by effective standalone cost descending, then by
 // their smallest path, then by their full sorted path list.
-func packGroupsFFD(builders []*batchBuilder, budget, envelope int, costs *itemCosts, manifests []domain.ManifestFile) ([]*batchBuilder, []domain.SkippedFile) {
+func packGroupsFFD(builders []*batchBuilder, budget, envelope int, costs *itemCosts, manifests []domain.ManifestFile, maxFiles, maxManifests int) ([]*batchBuilder, []domain.SkippedFile) {
 	var skipped []domain.SkippedFile
 	groups := make([]packGroup, 0, len(builders))
 	for _, b := range builders {
-		standalone := evaluateUnion(budget, envelope, costs, [][]domain.BatchFile{b.files}, manifests, false)
+		standalone := evaluateUnion(budget, envelope, costs, [][]domain.BatchFile{b.files}, manifests, false, maxFiles, maxManifests)
 		if standalone == nil {
 			for _, f := range b.files {
 				skipped = append(skipped, domain.SkippedFile{Path: f.Path, Reason: domain.SkipReasonBatchBudget})
@@ -379,7 +434,7 @@ func packGroupsFFD(builders []*batchBuilder, budget, envelope int, costs *itemCo
 	for _, grp := range groups {
 		placed := false
 		for i, bin := range bins {
-			candidate := evaluateUnion(budget, envelope, costs, [][]domain.BatchFile{bin.files, grp.standalone.files}, manifests, true)
+			candidate := evaluateUnion(budget, envelope, costs, [][]domain.BatchFile{bin.files, grp.standalone.files}, manifests, true, maxFiles, maxManifests)
 			if candidate == nil {
 				continue
 			}
@@ -399,10 +454,16 @@ func packGroupsFFD(builders []*batchBuilder, budget, envelope int, costs *itemCo
 // requireAllManifests is true and the relevant manifests do not fit with them.
 // When requireAllManifests is false, relevant manifests are attached in
 // priority order while they fit the remaining budget.
-func evaluateUnion(budget, envelope int, costs *itemCosts, fileSets [][]domain.BatchFile, manifests []domain.ManifestFile, requireAllManifests bool) *batchBuilder {
-	b := newBatchBuilder(budget, envelope, costs)
+func evaluateUnion(budget, envelope int, costs *itemCosts, fileSets [][]domain.BatchFile, manifests []domain.ManifestFile, requireAllManifests bool, maxFiles, maxManifests int) *batchBuilder {
+	b := newBatchBuilder(budget, envelope, costs, maxFiles, maxManifests)
 	for _, set := range fileSets {
 		for _, f := range set {
+			if b.has(f.Path) {
+				continue
+			}
+			if len(b.files) >= maxFiles {
+				return nil
+			}
 			b.addBatchFile(f)
 		}
 	}
@@ -411,6 +472,9 @@ func evaluateUnion(budget, envelope int, costs *itemCosts, fileSets [][]domain.B
 	}
 	relevant := relevantManifests(b.files, manifests)
 	if requireAllManifests {
+		if len(relevant) > maxManifests {
+			return nil
+		}
 		total := b.chars
 		for i, m := range relevant {
 			if i > 0 {
@@ -427,11 +491,62 @@ func evaluateUnion(budget, envelope int, costs *itemCosts, fileSets [][]domain.B
 		return b
 	}
 	for _, m := range relevant {
+		if len(b.manifests) >= maxManifests {
+			break
+		}
 		if b.manifestFits(costs.manifest(m)) {
 			b.addManifest(m)
 		}
 	}
 	return b
+}
+
+// attachOverflowManifests places manifests that did not fit their applicable
+// batches because of the per-batch manifest cap or budget. They are pooled into
+// manifest-only batches up to maxManifests and the character budget, so the API
+// guard ceilings are always respected without dropping valid manifests.
+func attachOverflowManifests(bins []*batchBuilder, budget, envelope int, costs *itemCosts, manifests []domain.ManifestFile, maxFiles, maxManifests int) []*batchBuilder {
+	for _, m := range manifests {
+		for _, b := range bins {
+			if b.manifestPaths[m.Path] || !manifestAppliesToBatch(b, m) {
+				continue
+			}
+			if b.manifestFits(costs.manifest(m)) {
+				b.addManifest(m)
+			}
+		}
+	}
+	for _, m := range manifests {
+		attached := false
+		applies := false
+		for _, b := range bins {
+			if b.manifestPaths[m.Path] {
+				attached = true
+				break
+			}
+			if manifestAppliesToBatch(b, m) {
+				applies = true
+			}
+		}
+		if attached || !applies {
+			continue
+		}
+		placed := false
+		for _, b := range bins {
+			if len(b.files) == 0 && b.manifestFits(costs.manifest(m)) {
+				b.addManifest(m)
+				placed = true
+				break
+			}
+		}
+		if placed {
+			continue
+		}
+		b := newBatchBuilder(budget, envelope, costs, maxFiles, maxManifests)
+		b.addManifest(m)
+		bins = append(bins, b)
+	}
+	return bins
 }
 
 // relevantManifests returns the manifests applicable to files, ordered by
@@ -547,6 +662,8 @@ func neighbours(g *graph.Graph, p string, less func(a, b string) int) []string {
 type batchBuilder struct {
 	budget        int
 	chars         int
+	maxFiles      int
+	maxManifests  int
 	costs         *itemCosts
 	files         []domain.BatchFile
 	inBatch       map[string]bool
@@ -556,10 +673,12 @@ type batchBuilder struct {
 	languages     map[string]bool
 }
 
-func newBatchBuilder(budget, envelope int, costs *itemCosts) *batchBuilder {
+func newBatchBuilder(budget, envelope int, costs *itemCosts, maxFiles, maxManifests int) *batchBuilder {
 	return &batchBuilder{
 		budget:        budget,
 		chars:         envelope,
+		maxFiles:      maxFiles,
+		maxManifests:  maxManifests,
 		costs:         costs,
 		inBatch:       map[string]bool{},
 		manifestPaths: map[string]bool{},
@@ -592,6 +711,9 @@ func (b *batchBuilder) fileAddCost(f domain.BatchFile) int {
 }
 
 func (b *batchBuilder) fits(f domain.BatchFile) bool {
+	if len(b.files) >= b.maxFiles {
+		return false
+	}
 	return b.chars+b.fileAddCost(f) <= b.budget
 }
 
@@ -611,6 +733,9 @@ func (b *batchBuilder) addBatchFile(f domain.BatchFile) {
 func (b *batchBuilder) wantsEcosystem(eco string) bool { return b.ecos[eco] }
 
 func (b *batchBuilder) manifestFits(itemCost int) bool {
+	if len(b.manifests) >= b.maxManifests {
+		return false
+	}
 	return b.manifestAddCost(itemCost) <= b.budget-b.chars
 }
 
@@ -624,7 +749,7 @@ func (b *batchBuilder) manifestAddCost(itemCost int) int {
 }
 
 func (b *batchBuilder) addManifest(m domain.ManifestFile) {
-	if b.manifestPaths[m.Path] {
+	if b.manifestPaths[m.Path] || len(b.manifests) >= b.maxManifests {
 		return
 	}
 	b.chars += b.manifestAddCost(b.costs.manifest(m))

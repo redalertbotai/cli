@@ -155,6 +155,60 @@ func TestMarkdownIsDeterministic(t *testing.T) {
 	}
 }
 
+func TestMarkdownPreservesBoldMarkers(t *testing.T) {
+	raw := domain.RawAnalysisResult{
+		Findings: []domain.Finding{{
+			Fingerprint:    "fp-bold",
+			Severity:       domain.SeverityHigh,
+			File:           "src/app.go",
+			StartLine:      1,
+			Title:          "**Destaque** no título",
+			Category:       "**Categoria**",
+			Description:    "**Classificação:** alta\n**Validação Controlada (somente com autorização):** sim",
+			Recommendation: "**Correção Recomendada:** aplicar patch",
+		}},
+	}
+	out := renderMarkdown(t, fixedOptions(), domain.Consolidate(raw, domain.ReportMetadata{}))
+
+	for _, want := range []string{
+		"**Destaque**",
+		"**Categoria**",
+		"**Classificação:** alta",
+		"**Validação Controlada (somente com autorização):** sim",
+		"**Correção Recomendada:** aplicar patch",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("markdown output missing preserved bold marker %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, `\**`) || strings.Contains(out, `\*\*`) {
+		t.Fatalf("markdown output escaped bold markers:\n%s", out)
+	}
+}
+
+func TestMarkdownUsesActiveRedactor(t *testing.T) {
+	const secret = "byok-literal-secret-9f3c"
+	raw := domain.RawAnalysisResult{
+		Findings: []domain.Finding{{
+			Fingerprint: "fp-secret",
+			Severity:    domain.SeverityHigh,
+			File:        "src/app.go",
+			StartLine:   1,
+			Title:       "leak " + secret,
+			Description: "key " + secret,
+		}},
+	}
+	opts := fixedOptions()
+	opts.Redactor = domain.NewRedactor(secret)
+	out := renderMarkdown(t, opts, domain.Consolidate(raw, domain.ReportMetadata{}))
+	if strings.Contains(out, secret) {
+		t.Fatalf("markdown output leaked active redactor secret:\n%s", out)
+	}
+	if !strings.Contains(out, "[REDACTED]") {
+		t.Fatal("markdown output has no redaction marker")
+	}
+}
+
 func TestMarkdownEscaping(t *testing.T) {
 	raw := domain.RawAnalysisResult{
 		Findings: []domain.Finding{{
@@ -234,6 +288,56 @@ func TestMarkdownRedactsFreeText(t *testing.T) {
 	}
 	if !strings.Contains(out, "[REDACTED]") {
 		t.Fatalf("markdown output has no redaction marker")
+	}
+}
+
+func TestMarkdownPortugueseBrazilLocalization(t *testing.T) {
+	opts := fixedOptions()
+	opts.Lang = "pt-BR"
+	out := renderMarkdown(t, opts, fixtureReport(t))
+
+	for _, want := range []string{
+		"# Red Alert Bot — Relatório de Auditoria de Segurança",
+		"- **Data (UTC):**",
+		"- **Escopo:** full",
+		"- **Ramo:** main",
+		"- **Gerador:** redalert v1.2.3",
+		"## Resumo Executivo",
+		"| Severidade | Quantidade |",
+		"**Maior severidade:** CRITICAL",
+		"**Postura geral:** Risco crítico. A remediação imediata é necessária antes do release. A análise está incompleta: 1 lote(s) falharam.",
+		"## Vulnerabilidades de Dependências (SCA)",
+		"| Manifesto | Pacote | Versão Atual | Versão Corrigida | CVE | Severidade |",
+		"## Achados de Código e Arquitetura",
+		"- **Local:** internal/win/handler.go:10-20",
+		"- **Ocorrências:** 2",
+		"**Análise Técnica e Vetor de Exploração**",
+		"**Impacto no Mundo Real**",
+		"**Remediação Sugerida**",
+		"## Cobertura da Análise e Arquivos Ignorados",
+		"- **Arquivos analisados:** 12",
+		"- **Manifestos analisados:** 1",
+		"- **Lotes:** 2/3 concluídos (1 com falha: TIMEOUT)",
+		"### Arquivos Ignorados",
+		"### Falhas de Lotes",
+		"- Lote 2 [TIMEOUT]: poll deadline exceeded",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("pt-BR markdown output missing %q:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"Executive Summary", "Scan Coverage", "completed", "Batch Failures"} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("pt-BR markdown output still contains English %q:\n%s", forbidden, out)
+		}
+	}
+	for _, secret := range []string{"abcdef123456", "supersecret"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("pt-BR markdown output leaked secret %q", secret)
+		}
+	}
+	if !strings.Contains(out, "[REDACTED]") {
+		t.Fatal("pt-BR markdown output has no redaction marker")
 	}
 }
 

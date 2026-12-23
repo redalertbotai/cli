@@ -23,10 +23,11 @@ const (
 // terminalRenderer writes the human-readable report for interactive use.
 type terminalRenderer struct {
 	opts RenderOptions
+	text *reportCatalog
 }
 
 func newTerminalRenderer(opts RenderOptions) Renderer {
-	return terminalRenderer{opts: opts}
+	return terminalRenderer{opts: opts, text: catalogFor(opts.Lang)}
 }
 
 // colorEnabled reports whether ANSI escapes may be emitted. Output to files
@@ -61,15 +62,15 @@ func colorize(sev domain.Severity, text string, on bool) string {
 // and written once, so a failed write never leaves a partially built buffer
 // behind inside the renderer.
 func (t terminalRenderer) Render(w io.Writer, r domain.ConsolidatedReport) error {
-	r = redactReport(r)
+	r = redactReport(r, t.opts.Redactor)
 	on := t.colorEnabled()
 	var b strings.Builder
 
-	writeHeader(&b, r, t.opts.Version)
-	writeSummary(&b, r.Summary, on)
-	writeDependencies(&b, r.Dependencies, on)
-	writeFindings(&b, r.Findings, on)
-	writeCoverage(&b, r.Coverage, r.Errors)
+	writeHeader(&b, r, t.opts.Version, t.text)
+	writeSummary(&b, r.Summary, on, t.text)
+	writeDependencies(&b, r.Dependencies, on, t.text)
+	writeFindings(&b, r.Findings, on, t.text)
+	writeCoverage(&b, r.Coverage, r.Errors, t.text)
 
 	if _, err := io.WriteString(w, b.String()); err != nil {
 		return fmt.Errorf("write terminal report: %w", err)
@@ -77,40 +78,47 @@ func (t terminalRenderer) Render(w io.Writer, r domain.ConsolidatedReport) error
 	return nil
 }
 
-func writeHeader(b *strings.Builder, r domain.ConsolidatedReport, version string) {
-	title := "Red Alert Bot — Security Audit"
-	if v := redactText(version); v != "" {
+// terminalSafe redacts secrets and strips ANSI/OSC control characters before
+// any untrusted value is written to the terminal renderer.
+func terminalSafe(s string) string {
+	return domain.SanitizeControl(redactText(s))
+}
+
+func writeHeader(b *strings.Builder, r domain.ConsolidatedReport, version string, text *reportCatalog) {
+	title := text.terminalTitle
+	if v := terminalSafe(version); v != "" {
 		title += " (v" + v + ")"
 	}
 	b.WriteString(title + "\n")
 	b.WriteString(terminalRule + "\n")
 
 	m := r.Metadata
-	fmt.Fprintf(b, "Target:   %s\n", orDash(redactText(m.Scope)))
-	if branch := redactText(m.Branch); branch != "" {
-		line := "Branch:   " + branch
-		if sha := redactText(m.CommitSHA); sha != "" {
+	fmt.Fprintf(b, "%-10s%s\n", text.terminalTarget+":", orDash(terminalSafe(m.Scope)))
+	branchLabel := text.terminalBranch
+	if branch := terminalSafe(m.Branch); branch != "" {
+		line := branch
+		if sha := terminalSafe(m.CommitSHA); sha != "" {
 			line += " (commit " + sha + ")"
 		}
-		b.WriteString(line + "\n")
-	} else if sha := redactText(m.CommitSHA); sha != "" {
-		fmt.Fprintf(b, "Commit:   %s\n", sha)
+		fmt.Fprintf(b, "%-10s%s\n", branchLabel+":", line)
+	} else if sha := terminalSafe(m.CommitSHA); sha != "" {
+		fmt.Fprintf(b, "%-10s%s\n", text.terminalCommit+":", sha)
 	}
 	stacks := make([]string, 0, len(m.Stacks))
 	for _, s := range m.Stacks {
-		stacks = append(stacks, redactText(s))
+		stacks = append(stacks, terminalSafe(s))
 	}
 	if len(stacks) == 0 {
-		b.WriteString("Stacks:   none detected\n")
+		fmt.Fprintf(b, "%-10s%s\n", text.terminalStacks+":", text.terminalNoneDetected)
 	} else {
-		fmt.Fprintf(b, "Stacks:   %s\n", strings.Join(stacks, ", "))
+		fmt.Fprintf(b, "%-10s%s\n", text.terminalStacks+":", strings.Join(stacks, ", "))
 	}
-	fmt.Fprintf(b, "Duration: %s\n", m.Duration)
+	fmt.Fprintf(b, "%-10s%s\n", text.terminalDuration+":", m.Duration)
 	b.WriteString("\n")
 }
 
-func writeSummary(b *strings.Builder, s domain.ReportSummary, on bool) {
-	b.WriteString("Severity Summary\n")
+func writeSummary(b *strings.Builder, s domain.ReportSummary, on bool, text *reportCatalog) {
+	b.WriteString(text.terminalSummary + "\n")
 	rows := []struct {
 		sev   domain.Severity
 		count int
@@ -124,62 +132,62 @@ func writeSummary(b *strings.Builder, s domain.ReportSummary, on bool) {
 		label := fmt.Sprintf("%-9s", row.sev.String())
 		fmt.Fprintf(b, "  %s %d\n", colorize(row.sev, label, on), row.count)
 	}
-	fmt.Fprintf(b, "  %-9s %d\n", "TOTAL", s.Total)
-	fmt.Fprintf(b, "Highest severity: %s\n\n", colorize(s.HighestSeverity, s.HighestSeverity.String(), on))
+	fmt.Fprintf(b, "  %-9s %d\n", text.terminalTotal, s.Total)
+	fmt.Fprintf(b, "%s: %s\n\n", text.terminalHighest, colorize(s.HighestSeverity, s.HighestSeverity.String(), on))
 }
 
-func writeDependencies(b *strings.Builder, deps []domain.DependencyVulnerability, on bool) {
-	fmt.Fprintf(b, "Dependency Vulnerabilities (SCA): %d\n", len(deps))
+func writeDependencies(b *strings.Builder, deps []domain.DependencyVulnerability, on bool, text *reportCatalog) {
+	fmt.Fprintf(b, "%s: %d\n", text.terminalDeps, len(deps))
 	if len(deps) == 0 {
-		b.WriteString("  No dependency vulnerabilities found.\n\n")
+		b.WriteString(text.terminalNoDeps + "\n\n")
 		return
 	}
 	for _, d := range deps {
-		fixed := redactText(d.FixedVersion)
+		fixed := terminalSafe(d.FixedVersion)
 		if fixed == "" {
-			fixed = "no fix available"
+			fixed = text.terminalNoFix
 		}
 		label := fmt.Sprintf("%-8s", d.Severity.String())
 		fmt.Fprintf(b, "  %s %s %s -> %s  %s  (%s)\n",
 			colorize(d.Severity, label, on),
-			redactText(d.PackageName),
-			redactText(d.InstalledVersion),
+			terminalSafe(d.PackageName),
+			terminalSafe(d.InstalledVersion),
 			fixed,
-			redactText(d.CveID),
-			redactText(d.Manifest),
+			terminalSafe(d.CveID),
+			terminalSafe(d.Manifest),
 		)
 	}
 	b.WriteString("\n")
 }
 
-func writeFindings(b *strings.Builder, findings []domain.Finding, on bool) {
-	fmt.Fprintf(b, "Code & Architecture Findings: %d\n", len(findings))
+func writeFindings(b *strings.Builder, findings []domain.Finding, on bool, text *reportCatalog) {
+	fmt.Fprintf(b, "%s: %d\n", text.terminalFindings, len(findings))
 	if len(findings) == 0 {
-		b.WriteString("  No code or architecture findings.\n\n")
+		b.WriteString(text.terminalNoFindings + "\n\n")
 		return
 	}
 	for i, f := range findings {
-		heading := redactText(f.Title)
-		if cat := redactText(f.Category); cat != "" {
+		heading := terminalSafe(f.Title)
+		if cat := terminalSafe(f.Category); cat != "" {
 			heading = cat + " — " + heading
 		}
 		fmt.Fprintf(b, "[%d] [%s] %s\n", i+1, colorize(f.Severity, f.Severity.String(), on), heading)
-		fmt.Fprintf(b, "    Location:    %s\n", location(f))
+		fmt.Fprintf(b, "    %-13s%s\n", text.terminalLocation+":", location(f, text))
 		if f.Occurrences > 1 {
-			fmt.Fprintf(b, "    Occurrences: %d\n", f.Occurrences)
+			fmt.Fprintf(b, "    %-13s%d\n", text.terminalOccurrences+":", f.Occurrences)
 		}
-		writeBlock(b, "Analysis", f.Description)
-		writeBlock(b, "Impact", f.Impact)
-		writeBlock(b, "Remediation", f.Recommendation)
+		writeBlock(b, text.terminalAnalysis, f.Description)
+		writeBlock(b, text.terminalImpact, f.Impact)
+		writeBlock(b, text.terminalRemediation, f.Recommendation)
 		b.WriteString("\n")
 	}
 }
 
 // location renders file:startLine-endLine, omitting line parts that are absent.
-func location(f domain.Finding) string {
-	file := redactText(f.File)
+func location(f domain.Finding, text *reportCatalog) string {
+	file := terminalSafe(f.File)
 	if file == "" {
-		file = "(no file)"
+		file = text.noFile
 	}
 	if f.StartLine <= 0 {
 		return file
@@ -193,7 +201,7 @@ func location(f domain.Finding) string {
 // writeBlock prints a labelled free-text field, indenting continuation lines.
 // Empty fields are skipped entirely.
 func writeBlock(b *strings.Builder, label, text string) {
-	text = strings.TrimSpace(redactText(text))
+	text = strings.TrimSpace(terminalSafe(text))
 	if text == "" {
 		return
 	}
@@ -204,43 +212,43 @@ func writeBlock(b *strings.Builder, label, text string) {
 	}
 }
 
-func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure) {
-	b.WriteString("Scan Coverage\n")
-	fmt.Fprintf(b, "  Files scanned:     %d\n", c.FilesScanned)
-	fmt.Fprintf(b, "  Manifests scanned: %d\n", c.ManifestsScanned)
-	fmt.Fprintf(b, "  Batches:           %s\n", batchCoverageSummary(c, errs))
+func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure, text *reportCatalog) {
+	b.WriteString(text.terminalCoverage + "\n")
+	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalFiles, c.FilesScanned)
+	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalManifests, c.ManifestsScanned)
+	fmt.Fprintf(b, "  %-*s%s\n", text.terminalCoverageWidth, text.terminalBatches, batchCoverageSummary(c, errs, text))
 
 	if len(c.Skipped) == 0 {
-		b.WriteString("  Skipped files:     0\n")
+		fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalSkipped, 0)
 	} else {
-		fmt.Fprintf(b, "  Skipped files:     %d\n", len(c.Skipped))
+		fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalSkipped, len(c.Skipped))
 		for _, group := range groupSkipped(c.Skipped) {
-			fmt.Fprintf(b, "    %s:\n", redactText(group.reason))
+			fmt.Fprintf(b, "    %s:\n", terminalSafe(group.reason))
 			for _, p := range group.paths {
-				fmt.Fprintf(b, "      - %s\n", redactText(p))
+				fmt.Fprintf(b, "      - %s\n", terminalSafe(p))
 			}
 		}
 	}
 
 	if len(errs) > 0 {
-		b.WriteString("  Batch failures:\n")
+		fmt.Fprintf(b, "  %s\n", text.terminalFailures)
 		for _, e := range errs {
-			fmt.Fprintf(b, "    - batch %d [%s]: %s\n", e.BatchIndex, redactText(e.Code), redactText(e.Message))
+			fmt.Fprintf(b, "    - %s %d [%s]: %s\n", text.terminalBatchPrefix, e.BatchIndex, terminalSafe(e.Code), terminalSafe(e.Message))
 		}
 	}
 }
 
 // batchCoverageSummary renders completed/failed counts and, when failures are
 // present, the distinct failure codes in deterministic order.
-func batchCoverageSummary(c domain.Coverage, errs []domain.BatchFailure) string {
-	summary := fmt.Sprintf("%d/%d completed", c.CompletedBatches, c.TotalBatches)
+func batchCoverageSummary(c domain.Coverage, errs []domain.BatchFailure, text *reportCatalog) string {
+	summary := fmt.Sprintf(text.batchCompletedFmt, c.CompletedBatches, c.TotalBatches)
 	if c.FailedBatches == 0 {
-		return summary + ", 0 failed"
+		return fmt.Sprintf(text.batchZeroFailedFmt, summary)
 	}
 	seen := make(map[string]bool, len(errs))
 	codes := make([]string, 0, len(errs))
 	for _, e := range errs {
-		code := strings.TrimSpace(e.Code)
+		code := strings.TrimSpace(terminalSafe(e.Code))
 		if code == "" || seen[code] {
 			continue
 		}
@@ -248,10 +256,10 @@ func batchCoverageSummary(c domain.Coverage, errs []domain.BatchFailure) string 
 		codes = append(codes, code)
 	}
 	if len(codes) == 0 {
-		return fmt.Sprintf("%s (%d failed)", summary, c.FailedBatches)
+		return fmt.Sprintf(text.batchFailedNoCodeFmt, summary, c.FailedBatches)
 	}
 	sort.Strings(codes)
-	return fmt.Sprintf("%s (%d failed: %s)", summary, c.FailedBatches, strings.Join(codes, ", "))
+	return fmt.Sprintf(text.batchFailedCodesFmt, summary, c.FailedBatches, strings.Join(codes, ", "))
 }
 
 // skippedGroup holds the sorted paths excluded for one reason.

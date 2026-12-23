@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+
+	"github.com/redalertbotai/cli/internal/domain"
 )
 
 // KeySource identifies where the effective SaaS API key came from.
@@ -38,6 +40,7 @@ func (s KeySource) String() string {
 type Flags struct {
 	APIURL string
 	APIKey string
+	Lang   string
 	LLM    LLMOverride
 }
 
@@ -47,6 +50,7 @@ type Resolved struct {
 	APIURL    string
 	APIKey    string
 	KeySource KeySource
+	Lang      string
 	LLM       LLMOverride
 }
 
@@ -98,6 +102,19 @@ func Resolve(flags Flags, getenv EnvFunc) (Resolved, error) {
 	}
 	out.LLM = llm
 
+	// Report language: flag > env > file > default. Aliases are normalized to
+	// the canonical identifier sent to the API and used by renderers.
+	langRaw := pick(flags.Lang, getenv(LangEnvVar), fileCfg.Lang)
+	if langRaw == "" {
+		out.Lang = domain.DefaultLanguage
+	} else {
+		lang, err := domain.NormalizeLanguage(langRaw)
+		if err != nil {
+			return Resolved{}, fmt.Errorf("language: %w", err)
+		}
+		out.Lang = lang
+	}
+
 	return out, nil
 }
 
@@ -108,7 +125,7 @@ func (r Resolved) KeyOrigin() KeySource {
 
 // Config returns the persisted subset of the resolved settings.
 func (r Resolved) Config() Config {
-	return Config{APIURL: r.APIURL, SaaSAPIKey: r.APIKey}
+	return Config{APIURL: r.APIURL, Lang: r.Lang, SaaSAPIKey: r.APIKey}
 }
 
 // resolveLLM merges BYOK values (flag > env) and enforces all-or-none semantics.

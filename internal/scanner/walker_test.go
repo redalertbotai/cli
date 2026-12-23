@@ -349,13 +349,12 @@ func TestScanHonorsGitInfoExclude(t *testing.T) {
 
 func TestScanHonorsWorktreeGitDirInfoExclude(t *testing.T) {
 	isolateIgnoreEnvironment(t)
-	base := t.TempDir()
-	root := filepath.Join(base, "worktree")
-	commonGitDir := filepath.Join(base, "repo", ".git")
+	root := filepath.Join(t.TempDir(), "worktree")
+	commonGitDir := filepath.Join(root, "gitmeta")
 	worktreeGitDir := filepath.Join(commonGitDir, "worktrees", "wt")
 	writeFile(t, commonGitDir, "info/exclude", ".kilo/ignored.ts\n")
 	writeFile(t, worktreeGitDir, "commondir", "../..\n")
-	writeFile(t, root, ".git", "gitdir: ../repo/.git/worktrees/wt\n")
+	writeFile(t, root, ".git", "gitdir: gitmeta/worktrees/wt\n")
 	writeFile(t, root, ".kilo/ignored.ts", "export const x = 1\n")
 	writeFile(t, root, "main.go", "package main\n")
 
@@ -459,5 +458,29 @@ func TestScanHonorsNestedGitignoreWithPrecedence(t *testing.T) {
 	}
 	if len(got.Files) != 1 || got.Files[0].Path != "keep.go" {
 		t.Errorf("Files = %+v, want only keep.go", got.Files)
+	}
+}
+
+func TestWalkExcludesTestsAndFixturesByDefault(t *testing.T) {
+	fsys := fstest.MapFS{
+		"main.go":                        {Data: []byte("package main\n")},
+		"internal/app/auth_test.go":      {Data: []byte("package app\n")},
+		"web/src/app.test.ts":            {Data: []byte("export {}\n")},
+		"web/src/app.spec.tsx":           {Data: []byte("export {}\n")},
+		"web/src/__tests__/helper.ts":    {Data: []byte("export {}\n")},
+		"testdata/fixtures/example.go":   {Data: []byte("package fixtures\n")},
+		"scripts/e2e/fixtures/replay.py": {Data: []byte("print(1)\n")},
+		"service/fixtures/response.json": {Data: []byte("{}\n")},
+	}
+	got, err := Walk(context.Background(), fsys, 0)
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	var files []string
+	for _, f := range got.Files {
+		files = append(files, f.Path)
+	}
+	if !reflect.DeepEqual(files, []string{"main.go"}) {
+		t.Fatalf("Files = %v, want only main.go (tests and fixtures excluded)", files)
 	}
 }

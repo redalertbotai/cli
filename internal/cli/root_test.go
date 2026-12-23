@@ -112,3 +112,12 @@ func TestReportErrorRedactsSecrets(t *testing.T) {
 type errLeak string
 
 func (e errLeak) Error() string { return string(e) }
+
+func TestNewRedactorFromEnvIncludesLLMAPIKey(t *testing.T) {
+	const secret = "sk-llm-env-secret-42"
+	t.Setenv("REDALERT_LLM_API_KEY", secret)
+	redactor := newRedactorFromEnv()
+	if got := redactor.Redact("leak " + secret); strings.Contains(got, secret) {
+		t.Fatalf("LLM env secret was not redacted: %q", got)
+	}
+}

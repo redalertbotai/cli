@@ -206,4 +206,17 @@ build/
 .idea/
 .vscode/
 *.min.js
+*_test.go
+*_test.py
+*.test.js
+*.test.jsx
+*.test.ts
+*.test.tsx
+*.spec.js
+*.spec.jsx
+*.spec.ts
+*.spec.tsx
+__tests__/
+testdata/
+fixtures/
 `

@@ -2,6 +2,7 @@ package packer_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -95,6 +96,12 @@ func batchPaths(b domain.AnalysisBatch) []string {
 	return out
 }
 
+func TestDefaultMaxPayloadCharsIsQuarterMegabyte(t *testing.T) {
+	if packer.DefaultMaxPayloadChars != 250000 {
+		t.Fatalf("DefaultMaxPayloadChars = %d, want 250000", packer.DefaultMaxPayloadChars)
+	}
+}
+
 func TestPackBatchesRespectsBudget(t *testing.T) {
 	var files []domain.SourceFile
 	for _, p := range []string{"src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/e.ts", "src/f.ts"} {
@@ -123,31 +130,42 @@ func TestPackBatchesRespectsBudget(t *testing.T) {
 	}
 }
 
-func TestPackBatchesDiscardsOversizedFileWithoutTruncation(t *testing.T) {
+func TestPackBatchesTruncatesOversizedFileInsteadOfDiscarding(t *testing.T) {
 	huge := src("src/huge.ts", 10000)
 	small := src("src/small.ts", 100)
 	files := []domain.SourceFile{huge, small}
 	g := buildGraph(t, files, nil)
 
-	plan, err := packer.PackBatches(g, files, nil, nil, packer.Options{MaxPayloadChars: 5000})
+	const budget = 5000
+	plan, err := packer.PackBatches(g, files, nil, nil, packer.Options{MaxPayloadChars: budget})
 	if err != nil {
 		t.Fatalf("PackBatches: %v", err)
 	}
-	if len(plan.Skipped) != 1 || plan.Skipped[0].Path != "src/huge.ts" || plan.Skipped[0].Reason != domain.SkipReasonBatchBudget {
-		t.Fatalf("Skipped=%+v, want single huge.ts with %s", plan.Skipped, domain.SkipReasonBatchBudget)
+	if len(plan.Skipped) != 0 {
+		t.Fatalf("Skipped=%+v, want none: oversized file must be truncated, not discarded", plan.Skipped)
 	}
+	if plan.TotalFiles != 2 {
+		t.Errorf("TotalFiles=%d, want 2", plan.TotalFiles)
+	}
+	var hugePlaced bool
 	for _, b := range plan.Batches {
 		for _, f := range b.Files {
 			if f.Path == "src/huge.ts" {
-				t.Fatalf("oversized file must not be placed in a batch")
+				hugePlaced = true
+				if len(f.Content) >= 10000 || len(f.Content) == 0 {
+					t.Fatalf("huge.ts content length=%d, want truncated non-empty content", len(f.Content))
+				}
 			}
 			if f.Path == "src/small.ts" && len(f.Content) != 100 {
 				t.Errorf("small.ts content length=%d, want 100 (no truncation)", len(f.Content))
 			}
 		}
+		if b.TotalChars > budget {
+			t.Errorf("batch %d TotalChars=%d exceeds budget %d", b.Index, b.TotalChars, budget)
+		}
 	}
-	if plan.TotalFiles != 1 {
-		t.Errorf("TotalFiles=%d, want 1", plan.TotalFiles)
+	if !hugePlaced {
+		t.Fatal("truncated huge.ts was not placed in any batch")
 	}
 }
 
@@ -536,5 +554,179 @@ func TestPackBatchesHonorsEnvelopeChars(t *testing.T) {
 	}
 	if len(plan.Batches) != 1 || plan.Batches[0].TotalChars != 120+item {
 		t.Fatalf("Batches=%+v, want one batch with TotalChars=%d", plan.Batches, 120+item)
+	}
+}
+
+func TestPackBatchesHonorsFileAndManifestGuardCaps(t *testing.T) {
+	if packer.DefaultMaxFilesPerBatch != 200 || packer.DefaultMaxManifestsPerBatch != 50 {
+		t.Fatalf("guard defaults = %d files / %d manifests, want 200 / 50",
+			packer.DefaultMaxFilesPerBatch, packer.DefaultMaxManifestsPerBatch)
+	}
+
+	t.Run("splits more than 200 files", func(t *testing.T) {
+		files := make([]domain.SourceFile, 0, 205)
+		for i := 0; i < 205; i++ {
+			files = append(files, src(fmt.Sprintf("src/f%03d.ts", i), 50))
+		}
+		g := buildGraph(t, files, nil)
+		plan, err := packer.PackBatches(g, files, nil, nil, packer.Options{MaxPayloadChars: 10_000_000})
+		if err != nil {
+			t.Fatalf("PackBatches: %v", err)
+		}
+		if len(plan.Batches) < 2 {
+			t.Fatalf("batches=%d, want >= 2 under the 200-file guard", len(plan.Batches))
+		}
+		total := 0
+		for _, b := range plan.Batches {
+			if len(b.Files) > 200 {
+				t.Errorf("batch %d has %d files, want <= 200", b.Index, len(b.Files))
+			}
+			total += len(b.Files)
+		}
+		if total != len(files) {
+			t.Errorf("placed files=%d, want %d", total, len(files))
+		}
+	})
+
+	t.Run("splits more than 50 manifests", func(t *testing.T) {
+		files := make([]domain.SourceFile, 0, 60)
+		manifests := make([]domain.ManifestFile, 0, 60)
+		for i := 0; i < 60; i++ {
+			dir := fmt.Sprintf("pkg%02d", i)
+			files = append(files, domain.SourceFile{
+				Path:     dir + "/a.ts",
+				Language: "typescript",
+				Content:  []byte("const x = 1;"),
+			})
+			manifests = append(manifests, domain.ManifestFile{
+				Path:      dir + "/package.json",
+				Ecosystem: "npm",
+				Content:   []byte(`{"name":"x"}`),
+			})
+		}
+		g := buildGraph(t, files, nil)
+		plan, err := packer.PackBatches(g, files, nil, manifests, packer.Options{MaxPayloadChars: 10_000_000})
+		if err != nil {
+			t.Fatalf("PackBatches: %v", err)
+		}
+		if len(plan.Batches) < 2 {
+			t.Fatalf("batches=%d, want >= 2 under the 50-manifest guard", len(plan.Batches))
+		}
+		attached := map[string]bool{}
+		for _, b := range plan.Batches {
+			if len(b.Manifests) > 50 {
+				t.Errorf("batch %d has %d manifests, want <= 50", b.Index, len(b.Manifests))
+			}
+			for _, m := range b.Manifests {
+				attached[m.Path] = true
+			}
+		}
+		if len(attached) != len(manifests) {
+			t.Errorf("attached manifests=%d, want all %d", len(attached), len(manifests))
+		}
+	})
+}
+
+func TestPackBatchesPreservesChainWithoutSharedContextExplosion(t *testing.T) {
+	files := []domain.SourceFile{
+		src("src/controller.ts", 100),
+		src("src/service.ts", 100),
+		src("src/repository.ts", 100),
+		src("src/helper.ts", 100),
+	}
+	metas := map[string]domain.FileMetadata{
+		"src/controller.ts": {Role: domain.RoleEntrypoint, InternalImportHints: []string{"./service"}},
+		"src/service.ts":    {Role: domain.RoleService, InternalImportHints: []string{"./repository"}},
+		"src/repository.ts": {Role: domain.RoleRepository, InternalImportHints: []string{"./helper"}},
+		"src/helper.ts":     {Role: domain.RoleShared},
+	}
+	g := buildGraph(t, files, metas)
+	item := fileItemLen(t, "src/controller.ts", domain.RoleEntrypoint, files[0].Content)
+	budget := testEnvelope + 4*item + 3 + 10
+
+	plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{MaxPayloadChars: budget})
+	if err != nil {
+		t.Fatalf("PackBatches: %v", err)
+	}
+	if len(plan.Batches) != 1 {
+		t.Fatalf("batches=%d, want 1 cohesive Controller->Service->Repository batch", len(plan.Batches))
+	}
+	want := []string{"src/controller.ts", "src/repository.ts", "src/service.ts", "src/helper.ts"}
+	if got := batchPaths(plan.Batches[0]); !slices.Equal(got, want) {
+		t.Fatalf("batch paths = %v, want %v", got, want)
+	}
+}
+
+func TestPackBatchesDoesNotTraverseThroughReusedSharedContext(t *testing.T) {
+	files := []domain.SourceFile{
+		src("src/a.ts", 100),
+		src("src/b.ts", 100),
+		src("src/c.ts", 100),
+		src("src/d.ts", 100),
+	}
+	metas := map[string]domain.FileMetadata{
+		"src/a.ts": {Role: domain.RoleShared, InternalImportHints: []string{"./b"}},
+		"src/b.ts": {Role: domain.RoleShared, InternalImportHints: []string{"./c"}},
+		"src/c.ts": {Role: domain.RoleShared, InternalImportHints: []string{"./d"}},
+		"src/d.ts": {Role: domain.RoleShared},
+	}
+	g := buildGraph(t, files, metas)
+	item := fileItemLen(t, "src/a.ts", domain.RoleShared, files[0].Content)
+	// Fits three files, so the fourth seed reuses an adjacent shared file as
+	// context; it must not walk backwards through that context into a, b.
+	budget := testEnvelope + 3*item + 2 + 1
+
+	plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{MaxPayloadChars: budget})
+	if err != nil {
+		t.Fatalf("PackBatches: %v", err)
+	}
+	totalOccurrences := 0
+	for _, b := range plan.Batches {
+		totalOccurrences += len(b.Files)
+		if b.TotalChars > budget {
+			t.Errorf("batch %d TotalChars=%d exceeds %d", b.Index, b.TotalChars, budget)
+		}
+	}
+	if totalOccurrences != len(files) {
+		t.Fatalf("file occurrences=%d, want %d (no transitive duplicate context): batches=%v",
+			totalOccurrences, len(files), filePathsOfPlan(plan))
+	}
+}
+
+func TestPackBatchesReusesSharedHelperAsDirectContext(t *testing.T) {
+	files := []domain.SourceFile{
+		src("src/c1.ts", 100),
+		src("src/s1.ts", 100),
+		src("src/r1.ts", 100),
+		src("src/c2.ts", 100),
+		src("src/s2.ts", 100),
+		src("src/r2.ts", 100),
+		src("src/shared.ts", 100),
+	}
+	metas := map[string]domain.FileMetadata{
+		"src/c1.ts":     {Role: domain.RoleEntrypoint, InternalImportHints: []string{"./s1"}},
+		"src/s1.ts":     {Role: domain.RoleService, InternalImportHints: []string{"./r1"}},
+		"src/r1.ts":     {Role: domain.RoleRepository, InternalImportHints: []string{"./shared"}},
+		"src/c2.ts":     {Role: domain.RoleEntrypoint, InternalImportHints: []string{"./s2"}},
+		"src/s2.ts":     {Role: domain.RoleService, InternalImportHints: []string{"./r2"}},
+		"src/r2.ts":     {Role: domain.RoleRepository, InternalImportHints: []string{"./shared"}},
+		"src/shared.ts": {Role: domain.RoleShared},
+	}
+	g := buildGraph(t, files, metas)
+	item := fileItemLen(t, "src/c1.ts", domain.RoleEntrypoint, files[0].Content)
+	budget := testEnvelope + 4*item + 3 + 20
+
+	plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{MaxPayloadChars: budget})
+	if err != nil {
+		t.Fatalf("PackBatches: %v", err)
+	}
+	if len(plan.Batches) != 2 {
+		t.Fatalf("batches=%d, want 2 (one per chain)", len(plan.Batches))
+	}
+	for _, b := range plan.Batches {
+		paths := batchPaths(b)
+		if !slices.Contains(paths, "src/shared.ts") {
+			t.Errorf("batch %d missing shared context helper: %v", b.Index, paths)
+		}
 	}
 }

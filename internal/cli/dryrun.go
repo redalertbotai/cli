@@ -24,7 +24,7 @@ func renderDryRun(w io.Writer, result domain.ScanResult, plan domain.BatchPlan, 
 	writeCoverage(&b, result, plan)
 	writeSkipped(&b, mergeSkipped(result.Skipped, plan.Skipped))
 
-	if _, err := io.WriteString(w, b.String()); err != nil {
+	if _, err := io.WriteString(w, domain.SanitizeControl(b.String())); err != nil {
 		return fmt.Errorf("write dry-run report: %w", err)
 	}
 	return nil
