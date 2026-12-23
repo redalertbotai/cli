@@ -208,7 +208,7 @@ func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFai
 	b.WriteString("Scan Coverage\n")
 	fmt.Fprintf(b, "  Files scanned:     %d\n", c.FilesScanned)
 	fmt.Fprintf(b, "  Manifests scanned: %d\n", c.ManifestsScanned)
-	fmt.Fprintf(b, "  Batches:           %d/%d completed, %d failed\n", c.CompletedBatches, c.TotalBatches, c.FailedBatches)
+	fmt.Fprintf(b, "  Batches:           %s\n", batchCoverageSummary(c, errs))
 
 	if len(c.Skipped) == 0 {
 		b.WriteString("  Skipped files:     0\n")
@@ -228,6 +228,30 @@ func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFai
 			fmt.Fprintf(b, "    - batch %d [%s]: %s\n", e.BatchIndex, redactText(e.Code), redactText(e.Message))
 		}
 	}
+}
+
+// batchCoverageSummary renders completed/failed counts and, when failures are
+// present, the distinct failure codes in deterministic order.
+func batchCoverageSummary(c domain.Coverage, errs []domain.BatchFailure) string {
+	summary := fmt.Sprintf("%d/%d completed", c.CompletedBatches, c.TotalBatches)
+	if c.FailedBatches == 0 {
+		return summary + ", 0 failed"
+	}
+	seen := make(map[string]bool, len(errs))
+	codes := make([]string, 0, len(errs))
+	for _, e := range errs {
+		code := strings.TrimSpace(e.Code)
+		if code == "" || seen[code] {
+			continue
+		}
+		seen[code] = true
+		codes = append(codes, code)
+	}
+	if len(codes) == 0 {
+		return fmt.Sprintf("%s (%d failed)", summary, c.FailedBatches)
+	}
+	sort.Strings(codes)
+	return fmt.Sprintf("%s (%d failed: %s)", summary, c.FailedBatches, strings.Join(codes, ", "))
 }
 
 // skippedGroup holds the sorted paths excluded for one reason.

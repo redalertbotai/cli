@@ -80,6 +80,9 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 		Coverage: jsonCoverage{
 			FilesScanned:     r.Coverage.FilesScanned,
 			ManifestsScanned: r.Coverage.ManifestsScanned,
+			BatchesTotal:     r.Coverage.TotalBatches,
+			BatchesCompleted: r.Coverage.CompletedBatches,
+			BatchesFailed:    r.Coverage.FailedBatches,
 			BatchesExecuted:  r.Coverage.CompletedBatches,
 			Skipped:          skipped,
 		},

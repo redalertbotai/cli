@@ -58,7 +58,7 @@ Code & Architecture Findings: 4
 Scan Coverage
   Files scanned:     12
   Manifests scanned: 1
-  Batches:           2/3 completed, 1 failed
+  Batches:           2/3 completed (1 failed: TIMEOUT)
   Skipped files:     1
     oversized:
       - big/model.bin

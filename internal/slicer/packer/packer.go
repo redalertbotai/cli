@@ -8,6 +8,7 @@
 package packer
 
 import (
+	"encoding/json"
 	"errors"
 	"path"
 	"slices"
@@ -18,17 +19,24 @@ import (
 	"github.com/redalertbotai/cli/internal/slicer/graph"
 )
 
-// DefaultMaxPayloadChars is used when Options.MaxPayloadChars is <= 0.
-const DefaultMaxPayloadChars = 500000
-
-// jsonOverheadPerItem is the fixed structural cost charged per file or manifest
-// to cover JSON keys, string escapes and the path/language/role metadata.
-const jsonOverheadPerItem = 128
+const (
+	// DefaultMaxPayloadChars is used when Options.MaxPayloadChars is <= 0.
+	DefaultMaxPayloadChars = 500000
+	// DefaultEnvelopeChars is a conservative allowance for the serialized
+	// request envelope and standard run metadata when Options.EnvelopeChars is
+	// <= 0. Callers that know the request metadata should pass its serialized
+	// cost through Options.EnvelopeChars.
+	DefaultEnvelopeChars = 512
+)
 
 // Options configures the packer.
 type Options struct {
 	// MaxPayloadChars is the per-batch budget. Values <= 0 select DefaultMaxPayloadChars.
 	MaxPayloadChars int
+	// EnvelopeChars is the serialized character cost of the root request
+	// envelope around the files and manifests arrays (request metadata and
+	// per-batch counters). Values <= 0 select DefaultEnvelopeChars.
+	EnvelopeChars int
 }
 
 // languageEcosystems maps a source language to the manifest ecosystems that
@@ -42,9 +50,99 @@ var languageEcosystems = map[string][]string{
 	"javascript": {"npm"},
 }
 
-// itemCost returns the budgeted size of one item with the given content length.
-func itemCost(contentLen int) int {
-	return contentLen + jsonOverheadPerItem
+// fileWireSize mirrors the file item serialized by the API client. Keeping the
+// exact JSON tags and field order makes its marshaled length equal to the item
+// written inside the request's files array, including encoding/json's escaping
+// of <, >, & and control characters.
+type fileWireSize struct {
+	Path     string `json:"path"`
+	Language string `json:"language"`
+	Role     string `json:"role"`
+	Content  string `json:"content"`
+}
+
+// manifestWireSize mirrors the manifest item serialized by the API client.
+type manifestWireSize struct {
+	Path      string `json:"path"`
+	Ecosystem string `json:"ecosystem"`
+	Content   string `json:"content"`
+}
+
+// fileItemCost returns the exact serialized JSON length of one file item.
+func fileItemCost(f domain.BatchFile) int {
+	raw, err := json.Marshal(fileWireSize{
+		Path:     f.Path,
+		Language: f.Language,
+		Role:     string(f.Role),
+		Content:  string(f.Content),
+	})
+	if err != nil {
+		return jsonUpperBound(f.Path) + jsonUpperBound(f.Language) +
+			jsonUpperBound(string(f.Role)) + jsonUpperBound(string(f.Content)) + 64
+	}
+	return len(raw)
+}
+
+// manifestItemCost returns the exact serialized JSON length of one manifest item.
+func manifestItemCost(m domain.ManifestFile) int {
+	raw, err := json.Marshal(manifestWireSize{
+		Path:      m.Path,
+		Ecosystem: m.Ecosystem,
+		Content:   string(m.Content),
+	})
+	if err != nil {
+		return jsonUpperBound(m.Path) + jsonUpperBound(m.Ecosystem) +
+			jsonUpperBound(string(m.Content)) + 48
+	}
+	return len(raw)
+}
+
+// jsonUpperBound bounds the encoded length of a JSON string: every byte can
+// expand to at most six characters (\u00XX), plus the surrounding quotes.
+func jsonUpperBound(s string) int {
+	return 6*len(s) + 2
+}
+
+// itemCosts caches the exact JSON item cost per path so each body is marshaled
+// once per PackBatches call.
+type itemCosts struct {
+	files     map[string]int
+	manifests map[string]int
+}
+
+func newItemCosts(byPath map[string]domain.SourceFile, roleOf func(string) domain.FileRole, manifests []domain.ManifestFile) *itemCosts {
+	c := &itemCosts{
+		files:     make(map[string]int, len(byPath)),
+		manifests: make(map[string]int, len(manifests)),
+	}
+	for p, f := range byPath {
+		c.files[p] = fileItemCost(domain.BatchFile{
+			Path:     f.Path,
+			Language: f.Language,
+			Role:     roleOf(p),
+			Content:  f.Content,
+		})
+	}
+	for _, m := range manifests {
+		if _, ok := c.manifests[m.Path]; !ok {
+			c.manifests[m.Path] = manifestItemCost(m)
+		}
+	}
+	return c
+}
+
+func (c *itemCosts) file(f domain.BatchFile) int {
+	if cost, ok := c.files[f.Path]; ok {
+		return cost
+	}
+	return fileItemCost(f)
+}
+
+func (c *itemCosts) manifest(m domain.ManifestFile) int {
+	if cost, ok := c.manifests[m.Path]; ok {
+		return cost
+	}
+	return manifestItemCost(m)
 }
 
 // PackBatches builds the batch plan for the graph g.
@@ -59,8 +157,8 @@ func itemCost(contentLen int) int {
 //
 // Second, the cohesive groups are consolidated by First-Fit Decreasing
 // bin-packing: larger groups are considered first and placed into the first
-// batch whose effective cost, including deduplicated manifests and their
-// per-item overhead, fits the budget. Ties in group size are broken by the
+// batch whose effective cost, including deduplicated manifests and their JSON
+// item costs, fits the budget. Ties in group size are broken by the
 // lexicographically smallest path in the group, and then by the full sorted
 // path list, so the output is deterministic.
 //
@@ -71,6 +169,11 @@ func itemCost(contentLen int) int {
 //
 // Output is deterministic: batches are emitted in bin order, files inside a
 // batch by role precedence then path, manifests by path, and Skipped by path.
+//
+// A batch's budgeted size is the serialized JSON cost of the root request
+// envelope (Options.EnvelopeChars) plus each file/manifest item marshaled with
+// the same fields and tags as the API client, including JSON string escaping
+// and the commas separating array elements.
 func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]domain.FileMetadata, manifests []domain.ManifestFile, opts Options) (domain.BatchPlan, error) {
 	if g == nil {
 		return domain.BatchPlan{}, errors.New("packer: nil graph")
@@ -78,6 +181,10 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 	budget := opts.MaxPayloadChars
 	if budget <= 0 {
 		budget = DefaultMaxPayloadChars
+	}
+	envelope := opts.EnvelopeChars
+	if envelope <= 0 {
+		envelope = DefaultEnvelopeChars
 	}
 
 	byPath := make(map[string]domain.SourceFile, len(files))
@@ -106,6 +213,9 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		return 0
 	}
 
+	allManifests := uniqueManifests(manifests)
+	costs := newItemCosts(byPath, roleOf, allManifests)
+
 	var skipped []domain.SkippedFile
 	oversized := map[string]bool{}
 	var seeds []string
@@ -114,7 +224,8 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		if !ok {
 			continue
 		}
-		if itemCost(len(f.Content)) > budget {
+		bf := batchFileFrom(f, roleOf(p))
+		if envelope+costs.file(bf) > budget {
 			oversized[p] = true
 			skipped = append(skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonBatchBudget})
 			continue
@@ -129,8 +240,8 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		if assigned[seed] {
 			continue
 		}
-		b := newBatchBuilder(budget)
-		b.add(byPath[seed], roleOf(seed))
+		b := newBatchBuilder(budget, envelope, costs)
+		b.addBatchFile(batchFileFrom(byPath[seed], roleOf(seed)))
 		assigned[seed] = true
 
 		queue := []string{seed}
@@ -147,10 +258,11 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 				if assigned[nb] && roleOf(nb) != domain.RoleShared {
 					continue
 				}
-				if !b.fits(byPath[nb]) {
+				nbFile := batchFileFrom(byPath[nb], roleOf(nb))
+				if !b.fits(nbFile) {
 					continue
 				}
-				b.add(byPath[nb], roleOf(nb))
+				b.addBatchFile(nbFile)
 				assigned[nb] = true
 				queue = append(queue, nb)
 			}
@@ -158,17 +270,16 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		builders = append(builders, b)
 	}
 
-	allManifests := uniqueManifests(manifests)
 	candidateManifests := make([]domain.ManifestFile, 0, len(allManifests))
 	for _, m := range allManifests {
-		if itemCost(len(m.Content)) > budget {
+		if envelope+costs.manifest(m) > budget {
 			skipped = append(skipped, domain.SkippedFile{Path: m.Path, Reason: domain.SkipReasonBatchBudget})
 			continue
 		}
 		candidateManifests = append(candidateManifests, m)
 	}
 
-	bins, groupSkipped := packGroupsFFD(builders, budget, candidateManifests)
+	bins, groupSkipped := packGroupsFFD(builders, budget, envelope, costs, candidateManifests)
 	skipped = append(skipped, groupSkipped...)
 
 	attached := map[string]bool{}
@@ -231,11 +342,11 @@ type packGroup struct {
 // packGroupsFFD runs the First-Fit Decreasing consolidation over the cohesive
 // groups. Groups are ordered by effective standalone cost descending, then by
 // their smallest path, then by their full sorted path list.
-func packGroupsFFD(builders []*batchBuilder, budget int, manifests []domain.ManifestFile) ([]*batchBuilder, []domain.SkippedFile) {
+func packGroupsFFD(builders []*batchBuilder, budget, envelope int, costs *itemCosts, manifests []domain.ManifestFile) ([]*batchBuilder, []domain.SkippedFile) {
 	var skipped []domain.SkippedFile
 	groups := make([]packGroup, 0, len(builders))
 	for _, b := range builders {
-		standalone := evaluateUnion(budget, [][]domain.BatchFile{b.files}, manifests, false)
+		standalone := evaluateUnion(budget, envelope, costs, [][]domain.BatchFile{b.files}, manifests, false)
 		if standalone == nil {
 			for _, f := range b.files {
 				skipped = append(skipped, domain.SkippedFile{Path: f.Path, Reason: domain.SkipReasonBatchBudget})
@@ -268,7 +379,7 @@ func packGroupsFFD(builders []*batchBuilder, budget int, manifests []domain.Mani
 	for _, grp := range groups {
 		placed := false
 		for i, bin := range bins {
-			candidate := evaluateUnion(budget, [][]domain.BatchFile{bin.files, grp.standalone.files}, manifests, true)
+			candidate := evaluateUnion(budget, envelope, costs, [][]domain.BatchFile{bin.files, grp.standalone.files}, manifests, true)
 			if candidate == nil {
 				continue
 			}
@@ -288,8 +399,8 @@ func packGroupsFFD(builders []*batchBuilder, budget int, manifests []domain.Mani
 // requireAllManifests is true and the relevant manifests do not fit with them.
 // When requireAllManifests is false, relevant manifests are attached in
 // priority order while they fit the remaining budget.
-func evaluateUnion(budget int, fileSets [][]domain.BatchFile, manifests []domain.ManifestFile, requireAllManifests bool) *batchBuilder {
-	b := newBatchBuilder(budget)
+func evaluateUnion(budget, envelope int, costs *itemCosts, fileSets [][]domain.BatchFile, manifests []domain.ManifestFile, requireAllManifests bool) *batchBuilder {
+	b := newBatchBuilder(budget, envelope, costs)
 	for _, set := range fileSets {
 		for _, f := range set {
 			b.addBatchFile(f)
@@ -301,8 +412,11 @@ func evaluateUnion(budget int, fileSets [][]domain.BatchFile, manifests []domain
 	relevant := relevantManifests(b.files, manifests)
 	if requireAllManifests {
 		total := b.chars
-		for _, m := range relevant {
-			total += itemCost(len(m.Content))
+		for i, m := range relevant {
+			if i > 0 {
+				total++
+			}
+			total += costs.manifest(m)
 		}
 		if total > budget {
 			return nil
@@ -313,7 +427,7 @@ func evaluateUnion(budget int, fileSets [][]domain.BatchFile, manifests []domain
 		return b
 	}
 	for _, m := range relevant {
-		if b.manifestFits(itemCost(len(m.Content))) {
+		if b.manifestFits(costs.manifest(m)) {
 			b.addManifest(m)
 		}
 	}
@@ -433,6 +547,7 @@ func neighbours(g *graph.Graph, p string, less func(a, b string) int) []string {
 type batchBuilder struct {
 	budget        int
 	chars         int
+	costs         *itemCosts
 	files         []domain.BatchFile
 	inBatch       map[string]bool
 	manifests     []domain.ManifestFile
@@ -441,9 +556,11 @@ type batchBuilder struct {
 	languages     map[string]bool
 }
 
-func newBatchBuilder(budget int) *batchBuilder {
+func newBatchBuilder(budget, envelope int, costs *itemCosts) *batchBuilder {
 	return &batchBuilder{
 		budget:        budget,
+		chars:         envelope,
+		costs:         costs,
 		inBatch:       map[string]bool{},
 		manifestPaths: map[string]bool{},
 		ecos:          map[string]bool{},
@@ -453,27 +570,38 @@ func newBatchBuilder(budget int) *batchBuilder {
 
 func (b *batchBuilder) has(p string) bool { return b.inBatch[p] }
 
-func (b *batchBuilder) fits(f domain.SourceFile) bool {
-	return b.chars+itemCost(len(f.Content)) <= b.budget
-}
-
-func (b *batchBuilder) add(f domain.SourceFile, role domain.FileRole) {
-	b.addBatchFile(domain.BatchFile{
+// batchFileFrom converts a scanned source file into a batch item.
+func batchFileFrom(f domain.SourceFile, role domain.FileRole) domain.BatchFile {
+	return domain.BatchFile{
 		Path:      f.Path,
 		Language:  f.Language,
 		Role:      role,
 		Content:   f.Content,
 		SizeBytes: int64(len(f.Content)),
-	})
+	}
+}
+
+// fileAddCost returns the incremental serialized cost of adding f, including
+// the comma that separates it from the previous file in the JSON array.
+func (b *batchBuilder) fileAddCost(f domain.BatchFile) int {
+	cost := b.costs.file(f)
+	if len(b.files) > 0 {
+		cost++
+	}
+	return cost
+}
+
+func (b *batchBuilder) fits(f domain.BatchFile) bool {
+	return b.chars+b.fileAddCost(f) <= b.budget
 }
 
 func (b *batchBuilder) addBatchFile(f domain.BatchFile) {
 	if b.inBatch[f.Path] {
 		return
 	}
+	b.chars += b.fileAddCost(f)
 	b.files = append(b.files, f)
 	b.inBatch[f.Path] = true
-	b.chars += itemCost(len(f.Content))
 	b.languages[f.Language] = true
 	for _, eco := range languageEcosystems[f.Language] {
 		b.ecos[eco] = true
@@ -482,17 +610,26 @@ func (b *batchBuilder) addBatchFile(f domain.BatchFile) {
 
 func (b *batchBuilder) wantsEcosystem(eco string) bool { return b.ecos[eco] }
 
-func (b *batchBuilder) manifestFits(cost int) bool {
-	return b.chars+cost <= b.budget
+func (b *batchBuilder) manifestFits(itemCost int) bool {
+	return b.manifestAddCost(itemCost) <= b.budget-b.chars
+}
+
+// manifestAddCost returns the incremental serialized cost of adding a manifest
+// with the given item cost, including the JSON array comma when needed.
+func (b *batchBuilder) manifestAddCost(itemCost int) int {
+	if len(b.manifests) > 0 {
+		return itemCost + 1
+	}
+	return itemCost
 }
 
 func (b *batchBuilder) addManifest(m domain.ManifestFile) {
 	if b.manifestPaths[m.Path] {
 		return
 	}
+	b.chars += b.manifestAddCost(b.costs.manifest(m))
 	b.manifests = append(b.manifests, m)
 	b.manifestPaths[m.Path] = true
-	b.chars += itemCost(len(m.Content))
 }
 
 // finalize converts the builders into the public plan with stable ordering.

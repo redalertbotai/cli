@@ -124,6 +124,28 @@ func nonNilStrings(s []string) []string {
 	return s
 }
 
+// envelopeCounterPlaceholder is a 10-digit batch counter that keeps the
+// measured request envelope an upper bound for any practical batch index and
+// total while fitting in a 32-bit int.
+const envelopeCounterPlaceholder = 1_000_000_000
+
+// RequestEnvelopeChars returns the serialized JSON length of the request
+// envelope and run metadata for a batch with empty files and manifests arrays.
+// Batch counters are reserved at their widest decimal width, so adding the
+// marshaled items and array separators to this value never underestimates the
+// payload size checked by encodePayload.
+func RequestEnvelopeChars(meta RequestMeta) int {
+	req := requestFrom(domain.AnalysisBatch{
+		Index: envelopeCounterPlaceholder,
+		Total: envelopeCounterPlaceholder,
+	}, meta)
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return 0
+	}
+	return len(raw)
+}
+
 // acceptedWire is the JSON body of an HTTP 202 response to POST /v1/cli/analyses.
 // PollAfterMs is decoded lazily so an invalid value falls back to the default
 // instead of failing the whole acceptance.

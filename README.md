@@ -269,7 +269,7 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--out <file>` | — | Write the report to a file instead of stdout. The file is created with mode `0600` (owner read/write only) and its parent directories are created when missing; a confirmation line `Report saved to <file>` goes to stderr and stdout stays empty. Works for dry-run and online scans. |
 | `--no-color` | `false` | Disable ANSI colors in terminal reports. The `NO_COLOR` environment variable has the same effect. Colors are also off when stdout is not a terminal and whenever `--out` is set. |
 | `--api-url` | unset | API base URL. HTTPS is required; plain HTTP is accepted only for `localhost` and `127.0.0.1`. |
-| `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch, counting file contents, manifests and a fixed per-item JSON overhead. The effective budget is the smaller of this value and the server-reported ceiling. Files that exceed the budget on their own are skipped with reason `batch_budget_exceeded`. Must be positive. |
+| `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch, counting the request envelope, file and manifest items including JSON escaping. The effective budget is the smaller of this value and the server-reported ceiling. Files that exceed the budget on their own are skipped with reason `batch_budget_exceeded`. Must be positive. |
 | `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`. On a `TRIAL` plan the default is reduced to `1` with a warning; an explicit value above `1` is kept but triggers a warning that it may be rate limited (HTTP `429`). |
 | `--no-compression` | `false` | Send analysis batches as plain JSON, without `Content-Encoding: gzip`. Useful for troubleshooting, and for staging smokes until the API accepts gzip (see [Operational note](#operational-note-no-compression)). |
 | `--poll-timeout` | `305s` | Maximum time to wait for each batch analysis to reach a terminal state. Must be positive. |
@@ -327,13 +327,17 @@ analysis batches. The pipeline runs offline in three stages:
    per batch, and ancestor manifests closest to the included files are
    prioritized while root manifests are retained.
 
-Each batch's size is the sum of file contents plus deduplicated manifest
-contents, plus a fixed overhead of 128 characters per item (files and unique
-manifests) to cover JSON keys and escaping. Groups are ordered deterministically
-for the bin-packing pass, with ties broken by the lexicographically smallest
-path. The budget is set by `--max-payload-chars`. A file that cannot fit in any
-batch on its own is not truncated; it is listed as skipped with reason
-`batch_budget_exceeded` and appears in the coverage line of the dry-run report.
+Each batch's size is measured as the serialized JSON payload: the root request
+envelope (run metadata and batch counters) plus each file and deduplicated
+manifest item marshaled exactly as submitted, including JSON escaping of `<`,
+`>`, `&`, quotes, backslashes and control characters, and the commas between
+array elements. The online scan passes the exact request metadata envelope size,
+so every batch stays within the budget enforced by the client after
+`json.Marshal`. Groups are ordered deterministically for the bin-packing pass,
+with ties broken by the lexicographically smallest path. The budget is set by
+`--max-payload-chars`. A file that cannot fit in any batch on its own is not
+truncated; it is listed as skipped with reason `batch_budget_exceeded` and
+appears in the coverage line of the dry-run report.
 
 The dry-run report lists the batch count, the budget, and for each batch its
 file and manifest counts, character total and roles, followed by a coverage
@@ -363,8 +367,8 @@ Unreleased builds default to `dev`, `none` and `unknown`.
 | Code | Meaning |
 |------|---------|
 | `0` | Success. |
-| `1` | Error: invalid usage or flags, configuration or I/O failure, or runtime error. |
-| `2` | Findings meet or exceed the `--fail-on` severity. |
+| `1` | Error: invalid usage or flags, configuration or I/O failure, runtime error, or partial batch failure (when at least one batch completed, the report is still rendered before exiting). |
+| `2` | Findings meet or exceed the `--fail-on` severity. If some batches also failed, both conditions are reported on stderr. |
 
 ## Environment variables
 

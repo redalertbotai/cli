@@ -77,6 +77,9 @@ type jsonFinding struct {
 type jsonCoverage struct {
 	FilesScanned     int           `json:"filesScanned"`
 	ManifestsScanned int           `json:"manifestsScanned"`
+	BatchesTotal     int           `json:"batchesTotal"`
+	BatchesCompleted int           `json:"batchesCompleted"`
+	BatchesFailed    int           `json:"batchesFailed"`
 	BatchesExecuted  int           `json:"batchesExecuted"`
 	Skipped          []jsonSkipped `json:"skipped"`
 }

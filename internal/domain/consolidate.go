@@ -81,12 +81,21 @@ func Consolidate(raw RawAnalysisResult, meta ReportMetadata) ConsolidatedReport 
 		return errs[i].BatchIndex < errs[j].BatchIndex
 	})
 
+	coverage := raw.Coverage
+	// Keep partial-run coverage consistent with the recorded batch failures.
+	if coverage.FailedBatches < len(errs) {
+		coverage.FailedBatches = len(errs)
+	}
+	if coverage.TotalBatches == 0 {
+		coverage.TotalBatches = coverage.CompletedBatches + coverage.FailedBatches
+	}
+
 	return ConsolidatedReport{
 		Metadata:     meta,
 		Summary:      summarize(findings, deps),
 		Findings:     findings,
 		Dependencies: deps,
-		Coverage:     raw.Coverage,
+		Coverage:     coverage,
 		Errors:       errs,
 	}
 }

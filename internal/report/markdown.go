@@ -214,7 +214,7 @@ func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.
 	b.WriteString("## Scan Coverage & Skipped Files\n\n")
 	fmt.Fprintf(b, "- **Files scanned:** %d\n", c.FilesScanned)
 	fmt.Fprintf(b, "- **Manifests scanned:** %d\n", c.ManifestsScanned)
-	fmt.Fprintf(b, "- **Batches:** %d/%d completed, %d failed\n", c.CompletedBatches, c.TotalBatches, c.FailedBatches)
+	fmt.Fprintf(b, "- **Batches:** %s\n", batchCoverageSummary(c, errs))
 	fmt.Fprintf(b, "- **Skipped files:** %d\n\n", len(c.Skipped))
 
 	b.WriteString("### Skipped Files\n\n")

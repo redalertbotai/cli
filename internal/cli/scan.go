@@ -194,7 +194,7 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.StringVar(&f.format, flagFormat, defaultFormat, "report format: terminal, markdown, json or sarif; terminal only for --dry-run")
 	flags.StringVar(&f.out, flagOut, "", "write the report to this file instead of stdout")
 	flags.StringVar(&f.apiURL, flagAPIURL, "", "Red Alert Bot API base URL (HTTPS, or localhost for tests)")
-	flags.Int64Var(&f.maxPayloadChars, flagMaxPayloadChars, defaultMaxPayloadChars, "maximum serialized characters per analysis batch, counting file contents, manifests and per-item JSON overhead; files that exceed it alone are skipped with reason batch_budget_exceeded")
+	flags.Int64Var(&f.maxPayloadChars, flagMaxPayloadChars, defaultMaxPayloadChars, "maximum serialized JSON characters per analysis batch, including the request envelope, JSON escaping and array separators; files that exceed it alone are skipped with reason batch_budget_exceeded")
 	flags.StringVar(&f.llm.BaseURL, flagLLMBaseURL, "", "BYOK LLM base URL; requires --llm-api-key and --llm-model")
 	flags.StringVar(&f.llm.APIKey, flagLLMAPIKey, "", "BYOK LLM API key, kept in memory only; requires --llm-base-url and --llm-model")
 	flags.StringVar(&f.llm.Model, flagLLMModel, "", "BYOK LLM model name; requires --llm-base-url and --llm-api-key")
@@ -307,8 +307,18 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	if err != nil {
 		return fmt.Errorf("scan workspace: %w", err)
 	}
+	meta := client.RequestMeta{
+		ClientVersion:   Version,
+		ScanMode:        scope.String(),
+		Branch:          deps.git.CurrentBranch(ctx, f.path),
+		CommitSHA:       deps.git.HeadSHA(ctx, f.path),
+		DetectedStacks:  stackNames(result.Stacks),
+		LLM:             resolved.LLM,
+		MaxPayloadChars: int(maxChars),
+	}
 	plan, err := slicer.Slice(ctx, result, slicer.PackOptions{
 		MaxPayloadChars: int(maxChars),
+		EnvelopeChars:   client.RequestEnvelopeChars(meta),
 		Root:            f.path,
 		Logger:          logger,
 	})
@@ -325,16 +335,6 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		return err
 	}
 
-	meta := client.RequestMeta{
-		ClientVersion:   Version,
-		ScanMode:        scope.String(),
-		Branch:          deps.git.CurrentBranch(ctx, f.path),
-		CommitSHA:       deps.git.HeadSHA(ctx, f.path),
-		DetectedStacks:  stackNames(result.Stacks),
-		LLM:             resolved.LLM,
-		MaxPayloadChars: int(maxChars),
-	}
-
 	var progress chan<- int
 	stopProgress := func() {}
 	if !isQuiet(cmd) {
@@ -343,14 +343,20 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	logger.Debug("submitting analysis batches", "batches", len(plan.Batches), "concurrency", f.concurrency)
 	clk := deps.clockOrDefault()
 	start := clk.Now()
-	results, err := c.RunBatches(ctx, plan.Batches, meta, progress)
+	results, batchErr := c.RunBatches(ctx, plan.Batches, meta, progress)
 	stopProgress()
-	if err != nil {
-		return fmt.Errorf("analyze batches: %w", err)
+	completedBatches := countCompleted(results)
+	if batchErr != nil && completedBatches == 0 {
+		return fmt.Errorf("analyze batches: %w", batchErr)
+	}
+	var failures []domain.BatchFailure
+	if batchErr != nil {
+		failures = batchFailuresFromError(batchErr)
 	}
 
 	raw := aggregateBatchResults(results)
-	raw.Coverage = buildCoverage(result, plan, results)
+	raw.Errors = failures
+	raw.Coverage = buildCoverage(result, plan, results, failures)
 	consolidated := domain.Consolidate(raw, domain.ReportMetadata{
 		Scope:     scope.String(),
 		Branch:    meta.Branch,
@@ -378,10 +384,31 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		return fmt.Errorf("invalid --%s %q: %w", flagFailOn, f.failOn, err)
 	}
 	highest := consolidated.Summary.HighestSeverity
-	if domain.ExceedsThreshold(highest, failOn) {
+	gateTripped := domain.ExceedsThreshold(highest, failOn)
+	if batchErr != nil {
+		partialErr := fmt.Errorf("partial scan: %d/%d batches completed; %w",
+			completedBatches, len(plan.Batches), batchErr)
+		if gateTripped {
+			gateErr := fmt.Errorf("%w: highest severity %s meets --%s %s",
+				ErrFailOnGate, highest, flagFailOn, failOn)
+			return fmt.Errorf("%w; %w", partialErr, gateErr)
+		}
+		return partialErr
+	}
+	if gateTripped {
 		return fmt.Errorf("%w: highest severity %s meets --%s %s", ErrFailOnGate, highest, flagFailOn, failOn)
 	}
 	return nil
+}
+
+// batchFailuresFromError extracts per-batch failures from a RunBatches error.
+// It falls back to a generic failure if a caller supplies an unrelated error.
+func batchFailuresFromError(err error) []domain.BatchFailure {
+	var runErr *domain.BatchRunError
+	if errors.As(err, &runErr) && len(runErr.Failures) > 0 {
+		return runErr.Failures
+	}
+	return []domain.BatchFailure{{Code: "ERROR", Message: err.Error()}}
 }
 
 // aggregateBatchResults flattens the completed batch results into the raw
@@ -398,14 +425,19 @@ func aggregateBatchResults(results []domain.BatchResult) domain.RawAnalysisResul
 
 // buildCoverage derives the report coverage from the scan inventory, the batch
 // plan and the batch outcomes. Skipped entries from the scanner and the slicer
-// are merged without duplicates.
-func buildCoverage(result domain.ScanResult, plan domain.BatchPlan, results []domain.BatchResult) domain.Coverage {
+// are merged without duplicates. When failures are supplied explicitly (partial
+// runs return only completed results), they are counted as failed batches.
+func buildCoverage(result domain.ScanResult, plan domain.BatchPlan, results []domain.BatchResult, failureSets ...[]domain.BatchFailure) domain.Coverage {
+	failed := countFailed(results)
+	if len(failureSets) > 0 && len(failureSets[0]) > failed {
+		failed = len(failureSets[0])
+	}
 	return domain.Coverage{
 		FilesScanned:     len(result.Files),
 		ManifestsScanned: len(result.Manifests),
 		TotalBatches:     len(plan.Batches),
 		CompletedBatches: countCompleted(results),
-		FailedBatches:    countFailed(results),
+		FailedBatches:    failed,
 		Skipped:          mergeSkipped(result.Skipped, plan.Skipped),
 	}
 }
@@ -423,9 +455,9 @@ func countCompleted(results []domain.BatchResult) int {
 }
 
 // countFailed counts the batch results that reached a terminal status other
-// than COMPLETED. RunBatches reports FAILED and LLM_OVERRIDE_REJECTED batches as
-// errors and returns no results for them, so this is 0 on success; it keeps the
-// count honest should a non-error failed status ever be returned.
+// than COMPLETED. Partial-run failures are returned separately and counted by
+// buildCoverage; this keeps the count honest should a non-error failed status
+// ever be returned in results.
 func countFailed(results []domain.BatchResult) int {
 	n := 0
 	for _, r := range results {

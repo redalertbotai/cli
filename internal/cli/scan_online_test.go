@@ -209,6 +209,67 @@ func multiBatchWorkspace(t *testing.T) string {
 	return writeOnlineWorkspace(t, files)
 }
 
+// threeBatchWorkspace returns a workspace whose three files sit in distinct
+// directories, yielding three batches under onlineBatchBudget.
+func threeBatchWorkspace(t *testing.T) string {
+	t.Helper()
+	filler := strings.Repeat("x", 800)
+	files := make(map[string]string, 3)
+	for i := 1; i <= 3; i++ {
+		files[fmt.Sprintf("pkg%d/x.go", i)] = fmt.Sprintf("package p%d\n// %s\n", i, filler)
+	}
+	return writeOnlineWorkspace(t, files)
+}
+
+// newPartialBatchServer serves three analyses keyed by batchIndex: batches 1
+// and 3 complete with distinct findings and batch 2 fails with MCP_REJECTED.
+func newPartialBatchServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/auth/status":
+			_, _ = io.WriteString(w, onlineAuthStatusBody)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/analyses":
+			var body io.Reader = r.Body
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gz, err := gzip.NewReader(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer gz.Close()
+				body = gz
+			}
+			var req struct {
+				BatchIndex int `json:"batchIndex"`
+			}
+			if err := json.NewDecoder(body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			uuid := fmt.Sprintf("u-%d", req.BatchIndex)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":%q,"status":"QUEUED","statusUrl":"/v1/cli/analyses/%s","replayed":false,"pollAfterMs":1}`, uuid, uuid)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/cli/analyses/"):
+			uuid := strings.TrimPrefix(r.URL.Path, "/v1/cli/analyses/")
+			if uuid == "u-2" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprintf(w, `{"analysisUuid":%q,"status":"FAILED","errorCode":"MCP_REJECTED","resultAvailable":false,"durationMs":10}`, uuid)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":%q,"status":"COMPLETED","resultAvailable":true,"durationMs":20,"items":[%s],"dependencies":[]}`,
+				uuid, findingJSON("HIGH", "fp-batch-"+strings.TrimPrefix(uuid, "u-")))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not found"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 func TestScanOnlineEndToEnd(t *testing.T) {
 	root := writeOnlineWorkspace(t, map[string]string{
 		"main.go": "package main\nfunc main(){}\n",
@@ -279,6 +340,81 @@ func TestScanOnlineJSONFormat(t *testing.T) {
 	}
 	if report.Coverage.BatchesExecuted < 1 {
 		t.Fatalf("coverage.batchesExecuted = %d, want >= 1", report.Coverage.BatchesExecuted)
+	}
+}
+
+func TestScanOnlinePartialFailureRendersCompletedBatches(t *testing.T) {
+	root := threeBatchWorkspace(t)
+	srv := newPartialBatchServer(t)
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps, "--path", root, "--format", "json", "--yes",
+		"--concurrency", "1", "--max-payload-chars", onlineBatchBudget, "--fail-on", "critical")
+	if run.err == nil {
+		t.Fatalf("partial scan succeeded, want error\nstdout:\n%s", run.stdout)
+	}
+	if got := ExitCode(run.err); got != ExitFailure {
+		t.Fatalf("exit code = %d, want %d (err: %v)", got, ExitFailure, run.err)
+	}
+	if !strings.Contains(run.err.Error(), "MCP_REJECTED") {
+		t.Fatalf("error = %q, want partial failure with MCP_REJECTED", run.err)
+	}
+
+	var report struct {
+		Findings []struct {
+			Fingerprint string `json:"fingerprint"`
+			Severity    string `json:"severity"`
+		} `json:"findings"`
+		Coverage struct {
+			BatchesTotal     int `json:"batchesTotal"`
+			BatchesCompleted int `json:"batchesCompleted"`
+			BatchesFailed    int `json:"batchesFailed"`
+		} `json:"coverage"`
+		Errors []struct {
+			BatchIndex int    `json:"batchIndex"`
+			Code       string `json:"code"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(run.stdout), &report); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", err, run.stdout)
+	}
+	if len(report.Findings) != 2 {
+		t.Fatalf("findings = %d, want 2 from completed batches:\n%s", len(report.Findings), run.stdout)
+	}
+	gotFingerprints := map[string]bool{}
+	for _, f := range report.Findings {
+		gotFingerprints[f.Fingerprint] = true
+	}
+	for _, want := range []string{"fp-batch-1", "fp-batch-3"} {
+		if !gotFingerprints[want] {
+			t.Errorf("findings missing %q: %+v", want, report.Findings)
+		}
+	}
+	if report.Coverage.BatchesTotal != 3 || report.Coverage.BatchesCompleted != 2 || report.Coverage.BatchesFailed != 1 {
+		t.Errorf("coverage = %+v, want total=3 completed=2 failed=1", report.Coverage)
+	}
+	if len(report.Errors) != 1 || report.Errors[0].BatchIndex != 2 || report.Errors[0].Code != "MCP_REJECTED" {
+		t.Errorf("errors = %+v, want batch 2 MCP_REJECTED", report.Errors)
+	}
+}
+
+func TestScanOnlinePartialFailureReportsGateAndFailure(t *testing.T) {
+	root := threeBatchWorkspace(t)
+	srv := newPartialBatchServer(t)
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps, "--path", root, "--yes", "--concurrency", "1",
+		"--max-payload-chars", onlineBatchBudget, "--fail-on", "high")
+	if got := ExitCode(run.err); got != ExitFailOnGate {
+		t.Fatalf("exit code = %d, want %d (err: %v)", got, ExitFailOnGate, run.err)
+	}
+	if run.err == nil {
+		t.Fatal("partial scan with gate tripped returned nil error")
+	}
+	for _, want := range []string{"partial scan: 2/3 batches completed", "MCP_REJECTED", ErrFailOnGate.Error()} {
+		if !strings.Contains(run.err.Error(), want) {
+			t.Errorf("combined error missing %q: %v", want, run.err)
+		}
 	}
 }
 

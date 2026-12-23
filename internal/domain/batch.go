@@ -52,8 +52,9 @@ func CompareRoles(a, b FileRole) int {
 
 // BatchFile is a source file placed inside an AnalysisBatch.
 //
-// SizeBytes is len(Content). The packer budgets in characters: each file costs
-// len(Content) plus a fixed per-item overhead (see the slicer packer).
+// SizeBytes is len(Content). The packer budgets the serialized JSON length of
+// each item, including JSON string escaping and array separators (see the
+// slicer packer).
 type BatchFile struct {
 	Path      string // relative path using '/' separators
 	Language  string
@@ -64,9 +65,10 @@ type BatchFile struct {
 
 // AnalysisBatch is one payload candidate for POST /v1/cli/analyses.
 //
-// TotalChars is the budgeted size of the batch: the sum of len(Content) for Files and
-// Manifests plus the fixed structural overhead per item. It never exceeds the
-// configured MaxPayloadChars.
+// TotalChars is the budgeted serialized JSON size of the batch: the root
+// request envelope plus the marshaled files and manifests items, including JSON
+// escaping and array separators. It never exceeds the configured
+// MaxPayloadChars.
 type AnalysisBatch struct {
 	Index      int // 1-based position of the batch
 	Total      int // total number of batches in the plan

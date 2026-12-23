@@ -111,7 +111,7 @@ _Not provided._
 
 - **Files scanned:** 12
 - **Manifests scanned:** 1
-- **Batches:** 2/3 completed, 1 failed
+- **Batches:** 2/3 completed (1 failed: TIMEOUT)
 - **Skipped files:** 1
 
 ### Skipped Files

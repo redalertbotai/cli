@@ -31,13 +31,16 @@ import (
 // PackOptions configures a slicing run.
 //
 // MaxPayloadChars is the per-batch character budget; values <= 0 select
-// packer.DefaultMaxPayloadChars. Parser extracts role and import hints per
+// packer.DefaultMaxPayloadChars. EnvelopeChars reserves the serialized request
+// envelope around the files and manifests arrays; values <= 0 select
+// packer.DefaultEnvelopeChars. Parser extracts role and import hints per
 // file; nil selects the Tree-sitter backed parser in slicer/ast. Logger receives
 // high-level diagnostics only (counts and timings) and never file content; nil
 // discards logs. Root is the workspace directory used to locate tsconfig.json;
 // an empty Root skips alias loading and the fallback "@/*" -> "./src/*" applies.
 type PackOptions struct {
 	MaxPayloadChars int
+	EnvelopeChars   int
 	Parser          domain.Parser
 	Logger          *slog.Logger
 	Root            string
@@ -119,7 +122,10 @@ func PackBatches(sl Sliced, manifests []domain.ManifestFile, opts PackOptions) (
 	}
 
 	start := time.Now()
-	plan, err := packer.PackBatches(sl.graph, sl.files, sl.metas, manifests, packer.Options{MaxPayloadChars: budget})
+	plan, err := packer.PackBatches(sl.graph, sl.files, sl.metas, manifests, packer.Options{
+		MaxPayloadChars: budget,
+		EnvelopeChars:   opts.EnvelopeChars,
+	})
 	if err != nil {
 		return domain.BatchPlan{}, fmt.Errorf("pack batches: %w", err)
 	}
