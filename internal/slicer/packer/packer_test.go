@@ -211,3 +211,173 @@ func TestPackBatchesRejectsNilGraph(t *testing.T) {
 		t.Fatal("expected error for nil graph")
 	}
 }
+
+func TestPackBatchesConsolidatesDisconnectedGroups(t *testing.T) {
+	files := []domain.SourceFile{
+		src("src/entry.ts", 100),
+		src("src/service.ts", 100),
+		src("src/repository.ts", 100),
+		src("src/shared.ts", 100),
+	}
+	metas := map[string]domain.FileMetadata{
+		"src/entry.ts":      {Role: domain.RoleEntrypoint},
+		"src/service.ts":    {Role: domain.RoleService},
+		"src/repository.ts": {Role: domain.RoleRepository},
+		"src/shared.ts":     {Role: domain.RoleShared},
+	}
+	g := buildGraph(t, files, metas)
+	budget := 4*(100+overhead) + 50
+
+	plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{MaxPayloadChars: budget})
+	if err != nil {
+		t.Fatalf("PackBatches: %v", err)
+	}
+	if len(plan.Batches) != 1 {
+		t.Fatalf("batches=%d, want 1 consolidated batch with paths %v", len(plan.Batches), filePathsOfPlan(plan))
+	}
+	got := batchPaths(plan.Batches[0])
+	want := []string{"src/entry.ts", "src/repository.ts", "src/service.ts", "src/shared.ts"}
+	if !slices.Equal(got, want) {
+		t.Errorf("batch paths = %v, want %v", got, want)
+	}
+	if plan.Batches[0].TotalChars > budget {
+		t.Errorf("TotalChars=%d exceeds budget %d", plan.Batches[0].TotalChars, budget)
+	}
+}
+
+func filePathsOfPlan(plan domain.BatchPlan) [][]string {
+	out := make([][]string, 0, len(plan.Batches))
+	for _, b := range plan.Batches {
+		out = append(out, batchPaths(b))
+	}
+	return out
+}
+
+func TestPackBatchesExactBudgetWithDeduplicatedManifests(t *testing.T) {
+	files := []domain.SourceFile{src("src/a.ts", 100), src("src/b.ts", 100)}
+	g := buildGraph(t, files, nil)
+	manifest := domain.ManifestFile{Path: "package.json", Ecosystem: "npm", Content: []byte(strings.Repeat("m", 50))}
+	manifests := []domain.ManifestFile{manifest, manifest}
+
+	fileCost := 2 * (100 + overhead)
+	manifestCost := 50 + overhead
+	budget := fileCost + manifestCost
+
+	plan, err := packer.PackBatches(g, files, nil, manifests, packer.Options{MaxPayloadChars: budget})
+	if err != nil {
+		t.Fatalf("PackBatches: %v", err)
+	}
+	if len(plan.Batches) != 1 {
+		t.Fatalf("batches=%d, want 1 at exact deduplicated budget %d", len(plan.Batches), budget)
+	}
+	b := plan.Batches[0]
+	if b.TotalChars != budget {
+		t.Errorf("TotalChars=%d, want exact %d", b.TotalChars, budget)
+	}
+	if len(b.Manifests) != 1 || b.Manifests[0].Path != "package.json" {
+		t.Errorf("Manifests=%+v, want package.json exactly once", b.Manifests)
+	}
+
+	// One character below the true combined cost must not merge the groups.
+	tight, err := packer.PackBatches(g, files, nil, manifests, packer.Options{MaxPayloadChars: budget - 1})
+	if err != nil {
+		t.Fatalf("PackBatches tight: %v", err)
+	}
+	if len(tight.Batches) != 2 {
+		t.Fatalf("tight batches=%d, want 2", len(tight.Batches))
+	}
+	for _, batch := range tight.Batches {
+		if batch.TotalChars > budget-1 {
+			t.Errorf("tight batch %d TotalChars=%d exceeds budget %d", batch.Index, batch.TotalChars, budget-1)
+		}
+		if len(batch.Manifests) != 1 || batch.Manifests[0].Path != "package.json" {
+			t.Errorf("tight batch manifests=%+v, want package.json once", batch.Manifests)
+		}
+	}
+}
+
+func TestPackBatchesConsolidationIsDeterministic(t *testing.T) {
+	files := []domain.SourceFile{
+		src("src/e.ts", 300),
+		src("src/d.ts", 300),
+		src("src/c.ts", 300),
+		src("src/a.ts", 300),
+		src("src/b.ts", 300),
+		src("src/f.ts", 100),
+	}
+	g := buildGraph(t, files, nil)
+	manifests := []domain.ManifestFile{
+		{Path: "package.json", Ecosystem: "npm", Content: []byte(strings.Repeat("m", 80))},
+	}
+	opts := packer.Options{MaxPayloadChars: 2*(300+overhead) + 80 + overhead + 10}
+
+	first, err := packer.PackBatches(g, files, nil, manifests, opts)
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		again, err := packer.PackBatches(g, files, nil, manifests, opts)
+		if err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+		if !reflect.DeepEqual(first, again) {
+			t.Fatalf("run %d produced a different consolidated plan", i)
+		}
+	}
+}
+
+func TestPackBatchesDeduplicatesAndSelectsNearestManifests(t *testing.T) {
+	files := []domain.SourceFile{
+		src("web/src/a.ts", 100),
+		src("src/b.ts", 100),
+	}
+	g := buildGraph(t, files, nil)
+	manifests := []domain.ManifestFile{
+		{Path: "package.json", Ecosystem: "npm", Content: []byte(`{"root":true}`)},
+		{Path: "package.json", Ecosystem: "npm", Content: []byte(`{"root":true}`)},
+		{Path: "web/package.json", Ecosystem: "npm", Content: []byte(`{"web":true}`)},
+		{Path: "testdata/fixtures/package.json", Ecosystem: "npm", Content: []byte(`{"fixture":true}`)},
+	}
+
+	plan, err := packer.PackBatches(g, files, nil, manifests, packer.Options{MaxPayloadChars: 5000})
+	if err != nil {
+		t.Fatalf("PackBatches: %v", err)
+	}
+	if len(plan.Batches) != 1 {
+		t.Fatalf("batches=%d, want 1", len(plan.Batches))
+	}
+	var got []string
+	for _, m := range plan.Batches[0].Manifests {
+		got = append(got, m.Path)
+	}
+	want := []string{"package.json", "web/package.json"}
+	if !slices.Equal(got, want) {
+		t.Errorf("manifests=%v, want %v (root and nearest ancestor, deduplicated, no fixture)", got, want)
+	}
+}
+
+func TestPackBatchesReportsManifestBudgetSkip(t *testing.T) {
+	files := []domain.SourceFile{src("src/a.ts", 100)}
+	g := buildGraph(t, files, nil)
+	manifests := []domain.ManifestFile{
+		{Path: "package.json", Ecosystem: "npm", Content: []byte(strings.Repeat("m", 600))},
+	}
+	budget := 800
+
+	plan, err := packer.PackBatches(g, files, nil, manifests, packer.Options{MaxPayloadChars: budget})
+	if err != nil {
+		t.Fatalf("PackBatches: %v", err)
+	}
+	if len(plan.Batches) != 1 || len(plan.Batches[0].Files) != 1 {
+		t.Fatalf("batches=%+v, want one batch with the source file", plan.Batches)
+	}
+	if plan.Batches[0].TotalChars > budget {
+		t.Errorf("TotalChars=%d exceeds budget %d", plan.Batches[0].TotalChars, budget)
+	}
+	if len(plan.Batches[0].Manifests) != 0 {
+		t.Errorf("Manifests=%+v, want none (manifest did not fit)", plan.Batches[0].Manifests)
+	}
+	if len(plan.Skipped) != 1 || plan.Skipped[0].Path != "package.json" || plan.Skipped[0].Reason != domain.SkipReasonBatchBudget {
+		t.Errorf("Skipped=%+v, want package.json with %s", plan.Skipped, domain.SkipReasonBatchBudget)
+	}
+}

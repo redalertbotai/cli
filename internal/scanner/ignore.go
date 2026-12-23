@@ -21,6 +21,22 @@ type ignoreRule struct {
 	// one) and is therefore matched against the full relative path. Otherwise
 	// it is matched against the entry's base name at any depth.
 	anchored bool
+	// base is the slash-separated directory (relative to the scan root) that
+	// owns the ignore file, or "" for root-level and global sources. A rule
+	// from a nested .gitignore only applies beneath base.
+	base string
+}
+
+// ignoreSource is one parsed ignore file body, optionally scoped to the
+// directory that owns it.
+type ignoreSource struct {
+	// name identifies the origin in parse errors.
+	name string
+	// base is the slash-separated directory relative to the scan root, or ""
+	// when the rules apply to the whole workspace.
+	base string
+	// content is the raw ignore file text.
+	content string
 }
 
 // IgnoreMatcher applies .gitignore and .redalertignore rules to relative,
@@ -41,14 +57,36 @@ type IgnoreMatcher struct {
 // precedence over earlier ones, as in git, so pass .gitignore before
 // .redalertignore. It returns an error when a pattern is malformed.
 func NewIgnoreMatcher(contents ...string) (*IgnoreMatcher, error) {
+	sources := make([]ignoreSource, 0, len(contents))
+	for i, content := range contents {
+		sources = append(sources, ignoreSource{
+			name:    fmt.Sprintf("ignore source %d", i+1),
+			content: content,
+		})
+	}
+	return newIgnoreMatcher(sources...)
+}
+
+// newIgnoreMatcher parses ordered sources; later sources and later rules take
+// precedence over earlier ones.
+func newIgnoreMatcher(sources ...ignoreSource) (*IgnoreMatcher, error) {
 	m := &IgnoreMatcher{}
-	for _, content := range contents {
-		for lineNo, rawLine := range strings.Split(content, "\n") {
+	for _, source := range sources {
+		base := strings.Trim(path.Clean(source.base), "/")
+		if base == "." {
+			base = ""
+		}
+		for lineNo, rawLine := range strings.Split(source.content, "\n") {
 			rule, ok, err := parseIgnoreLine(rawLine)
 			if err != nil {
-				return nil, fmt.Errorf("ignore line %d: %w", lineNo+1, err)
+				name := source.name
+				if name == "" {
+					name = "ignore source"
+				}
+				return nil, fmt.Errorf("%s: ignore line %d: %w", name, lineNo+1, err)
 			}
 			if ok {
+				rule.base = base
 				m.rules = append(m.rules, rule)
 			}
 		}
@@ -133,6 +171,16 @@ func (m *IgnoreMatcher) ignoredEntry(p string, isDir bool) bool {
 // Patterns that cannot be evaluated never match; they are rejected up front by
 // NewIgnoreMatcher.
 func (r ignoreRule) matches(p string) bool {
+	if r.base != "" {
+		prefix := r.base + "/"
+		if !strings.HasPrefix(p, prefix) {
+			return false
+		}
+		p = strings.TrimPrefix(p, prefix)
+		if p == "" {
+			return false
+		}
+	}
 	target := p
 	if !r.anchored {
 		target = path.Base(p)
@@ -143,7 +191,9 @@ func (r ignoreRule) matches(p string) bool {
 
 // DefaultIgnoreRules are the built-in directory and minified-asset exclusions
 // applied before any user .gitignore or .redalertignore rules. They are
-// expressed in the same syntax as ignore files.
+// expressed in the same syntax as ignore files. Unanchored directory rules
+// apply at every depth, so nested dependency trees such as
+// .kilo/node_modules/ or service/vendor/ are skipped too.
 const DefaultIgnoreRules = `.git/
 node_modules/
 target/

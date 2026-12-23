@@ -2,9 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -113,10 +115,23 @@ func TestScanDryRunOutputIsSorted(t *testing.T) {
 	if first.stdout != second.stdout {
 		t.Fatalf("dry-run output is not deterministic:\n%s\n---\n%s", first.stdout, second.stdout)
 	}
-	b1 := strings.Index(first.stdout, "Batch 1/")
-	b2 := strings.Index(first.stdout, "Batch 2/")
-	if b1 < 0 || b2 < 0 || b1 > b2 {
-		t.Fatalf("batches not listed in index order:\n%s", first.stdout)
+	header := "Batches: "
+	headerAt := strings.Index(first.stdout, header)
+	if headerAt < 0 {
+		t.Fatalf("missing batch count:\n%s", first.stdout)
+	}
+	fields := strings.Fields(first.stdout[headerAt+len(header):])
+	count, err := strconv.Atoi(fields[0])
+	if err != nil || count < 1 {
+		t.Fatalf("invalid batch count %q:\n%s", fields[0], first.stdout)
+	}
+	prev := -1
+	for i := 1; i <= count; i++ {
+		pos := strings.Index(first.stdout, fmt.Sprintf("Batch %d/%d", i, count))
+		if pos < 0 || pos <= prev {
+			t.Fatalf("batches not listed in index order:\n%s", first.stdout)
+		}
+		prev = pos
 	}
 }
 

@@ -154,9 +154,10 @@ applies these guards:
 
 - **`.git/` is always ignored.** The `.git` directory is skipped during the
   walk, in any depth, for full, `--diff` and `--staged` scans. Its files are not
-  opened and do not appear in the *Skipped Files* section of the report. Other
-  defaults are not affected: `node_modules`, `target` and `.venv` are **not**
-  ignored by default; use `.redalertignore` for them.
+  opened and do not appear in the *Skipped Files* section of the report.
+  Built-in defaults also ignore dependency and environment directories such as
+  `node_modules`, `vendor`, `target`, `.venv`, `__pycache__`, `dist` and
+  `build` at any depth; use `.redalertignore` to re-include a path if needed.
 - **`TRIAL` plan.** If the plan is `TRIAL` and `--concurrency` was not set, the
   concurrency is reduced to `1` and a warning is printed on stderr. If you set
   `--concurrency` above `1` explicitly, the value is kept and a warning is
@@ -316,15 +317,22 @@ analysis batches. The pipeline runs offline in three stages:
    and JS/TS through relative paths and `tsconfig.json` aliases. Only
    `tsconfig.json` at the workspace root is read; without it the default alias
    `@/*` maps to `./src/*`. No network access is involved.
-3. **Packing** (`internal/slicer/packer`): files are grouped so that an
-   entrypoint stays with the services and repositories it imports whenever the
-   budget allows. Manifests are attached only to batches whose languages match
-   their ecosystem (for example `go.mod` to Go, `package.json` to npm).
+3. **Packing** (`internal/slicer/packer`): first, cohesive groups are grown so
+   that an entrypoint stays with the services and repositories it imports
+   whenever the budget allows. A second **First-Fit Decreasing** bin-packing
+   pass then consolidates multiple small disconnected groups into the same
+   batch while the effective cost fits `--max-payload-chars`. Manifests are
+   attached only to batches whose languages match their ecosystem (for example
+   `go.mod` to Go, `package.json` to npm); each manifest appears at most once
+   per batch, and ancestor manifests closest to the included files are
+   prioritized while root manifests are retained.
 
-Each batch's size is the sum of file contents plus manifest contents, plus a
-fixed overhead of 128 characters per item to cover JSON keys and escaping. The
-budget is set by `--max-payload-chars`. A file that cannot fit in any batch on
-its own is not truncated; it is listed as skipped with reason
+Each batch's size is the sum of file contents plus deduplicated manifest
+contents, plus a fixed overhead of 128 characters per item (files and unique
+manifests) to cover JSON keys and escaping. Groups are ordered deterministically
+for the bin-packing pass, with ties broken by the lexicographically smallest
+path. The budget is set by `--max-payload-chars`. A file that cannot fit in any
+batch on its own is not truncated; it is listed as skipped with reason
 `batch_budget_exceeded` and appears in the coverage line of the dry-run report.
 
 The dry-run report lists the batch count, the budget, and for each batch its
@@ -407,10 +415,13 @@ and `REDALERT_LLM_MODEL`. Flags take precedence over the environment.
 
 ## Excluding files with `.redalertignore`
 
-The scanner reads `.gitignore` and `.redalertignore` files from the workspace
-and skips matching paths. Use `.redalertignore` for paths that are tracked by
-git but should not be sent for analysis, such as generated code or vendored
-fixtures:
+The scanner reads `.gitignore` files from the workspace and its subdirectories,
+`<root>/.git/info/exclude` (resolving worktree/submodule gitdir pointers), the
+user-level Git excludes file (`core.excludesFile`, or
+`$XDG_CONFIG_HOME/git/ignore` / `~/.config/git/ignore`), and `.redalertignore`
+files, and skips matching paths. Use `.redalertignore` for paths that are
+tracked by git but should not be sent for analysis, such as generated code or
+vendored fixtures:
 
 ```text
 # .redalertignore
@@ -454,7 +465,8 @@ Red Alert Bot CLI is released under the [MIT License](LICENSE).
 
 ## Known limitations
 
-- **Ignore rules are partial.** The walker honours `.gitignore` and
+- **Ignore rules are partial.** The walker honours `.gitignore` files
+  (including `.git/info/exclude` and the user-level Git excludes file),
   `.redalertignore` files and a built-in sensitive-file blocklist, but it is not
   a full reimplementation of git's ignore semantics. Review the `--dry-run`
   inventory before relying on the scope of a scan, and add a `.redalertignore`

@@ -9,8 +9,10 @@ package packer
 
 import (
 	"errors"
+	"path"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/redalertbotai/cli/internal/domain"
 	"github.com/redalertbotai/cli/internal/slicer/graph"
@@ -47,18 +49,27 @@ func itemCost(contentLen int) int {
 
 // PackBatches builds the batch plan for the graph g.
 //
-// files supplies the contents and languages of every node in g, metas supplies
-// each node's role (missing entries default to domain.RoleShared), and manifests
-// are the dependency manifests to attach to matching batches.
+// First, seeds are visited by role precedence then path. Each seed opens a
+// cohesive group that is grown by a breadth-first walk over the import graph
+// (both directions), visiting neighbours by role precedence then path. A file
+// already placed as a primary member of another group is reused only when it
+// is shared, and then only as context. A group whose files alone exceed the
+// budget is never truncated: its files are listed in plan.Skipped with
+// domain.SkipReasonBatchBudget.
 //
-// Seeds are visited by role precedence then path. Each seed opens a batch that
-// is grown by a breadth-first walk over the import graph (both directions),
-// visiting neighbours by role precedence then path. A file already placed as a
-// primary member of another batch is reused only when it is shared, and then
-// only as context. A file whose cost alone exceeds the budget is never
-// truncated: it is listed in plan.Skipped with domain.SkipReasonBatchBudget.
+// Second, the cohesive groups are consolidated by First-Fit Decreasing
+// bin-packing: larger groups are considered first and placed into the first
+// batch whose effective cost, including deduplicated manifests and their
+// per-item overhead, fits the budget. Ties in group size are broken by the
+// lexicographically smallest path in the group, and then by the full sorted
+// path list, so the output is deterministic.
 //
-// Output is deterministic: batches are emitted in seed order, files inside a
+// Manifests are deduplicated per batch and attached only when their ecosystem
+// matches the batch and they are the manifest of an ancestor directory of a
+// matching file (or a root manifest). Closer ancestor manifests are considered
+// first, while root manifests are kept whenever budget allows.
+//
+// Output is deterministic: batches are emitted in bin order, files inside a
 // batch by role precedence then path, manifests by path, and Skipped by path.
 func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]domain.FileMetadata, manifests []domain.ManifestFile, opts Options) (domain.BatchPlan, error) {
 	if g == nil {
@@ -147,8 +158,45 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		builders = append(builders, b)
 	}
 
-	sortedManifests := slices.Clone(manifests)
-	slices.SortFunc(sortedManifests, func(a, b domain.ManifestFile) int {
+	allManifests := uniqueManifests(manifests)
+	candidateManifests := make([]domain.ManifestFile, 0, len(allManifests))
+	for _, m := range allManifests {
+		if itemCost(len(m.Content)) > budget {
+			skipped = append(skipped, domain.SkippedFile{Path: m.Path, Reason: domain.SkipReasonBatchBudget})
+			continue
+		}
+		candidateManifests = append(candidateManifests, m)
+	}
+
+	bins, groupSkipped := packGroupsFFD(builders, budget, candidateManifests)
+	skipped = append(skipped, groupSkipped...)
+
+	attached := map[string]bool{}
+	for _, b := range bins {
+		for _, m := range b.manifests {
+			attached[m.Path] = true
+		}
+	}
+	for _, m := range candidateManifests {
+		if attached[m.Path] {
+			continue
+		}
+		for _, b := range bins {
+			if manifestAppliesToBatch(b, m) {
+				skipped = append(skipped, domain.SkippedFile{Path: m.Path, Reason: domain.SkipReasonBatchBudget})
+				break
+			}
+		}
+	}
+
+	return finalize(bins, skipped), nil
+}
+
+// uniqueManifests collapses manifests with the same path, preserving the first
+// one seen after sorting by path for deterministic input handling.
+func uniqueManifests(manifests []domain.ManifestFile) []domain.ManifestFile {
+	sorted := slices.Clone(manifests)
+	slices.SortStableFunc(sorted, func(a, b domain.ManifestFile) int {
 		switch {
 		case a.Path < b.Path:
 			return -1
@@ -157,32 +205,214 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		}
 		return 0
 	})
-	for _, m := range sortedManifests {
-		cost := itemCost(len(m.Content))
-		if cost > budget {
-			skipped = append(skipped, domain.SkippedFile{Path: m.Path, Reason: domain.SkipReasonBatchBudget})
+	out := make([]domain.ManifestFile, 0, len(sorted))
+	seen := map[string]bool{}
+	for _, m := range sorted {
+		if seen[m.Path] {
 			continue
 		}
-		// A manifest whose ecosystem matches no batch is not applicable to this
-		// scan and is left out silently. A matching manifest that does not fit
-		// any matching batch is reported as skipped for budget reasons.
-		candidates, placed := 0, false
-		for _, b := range builders {
-			if !b.wantsEcosystem(m.Ecosystem) {
-				continue
+		seen[m.Path] = true
+		out = append(out, m)
+	}
+	return out
+}
+
+// packGroup is one atomic cohesive group produced by the first pass.
+type packGroup struct {
+	// standalone is the batch built from this group's files alone, including
+	// the manifests that fit when it is not merged with other groups.
+	standalone *batchBuilder
+	// minPath is the lexicographically smallest file path in the group.
+	minPath string
+	// paths is the sorted list of file paths, used as a total tie-breaker.
+	paths []string
+}
+
+// packGroupsFFD runs the First-Fit Decreasing consolidation over the cohesive
+// groups. Groups are ordered by effective standalone cost descending, then by
+// their smallest path, then by their full sorted path list.
+func packGroupsFFD(builders []*batchBuilder, budget int, manifests []domain.ManifestFile) ([]*batchBuilder, []domain.SkippedFile) {
+	var skipped []domain.SkippedFile
+	groups := make([]packGroup, 0, len(builders))
+	for _, b := range builders {
+		standalone := evaluateUnion(budget, [][]domain.BatchFile{b.files}, manifests, false)
+		if standalone == nil {
+			for _, f := range b.files {
+				skipped = append(skipped, domain.SkippedFile{Path: f.Path, Reason: domain.SkipReasonBatchBudget})
 			}
-			candidates++
-			if b.manifestFits(cost) {
-				b.addManifest(m)
-				placed = true
-			}
+			continue
 		}
-		if candidates > 0 && !placed {
-			skipped = append(skipped, domain.SkippedFile{Path: m.Path, Reason: domain.SkipReasonBatchBudget})
+		paths := make([]string, 0, len(b.files))
+		for _, f := range b.files {
+			paths = append(paths, f.Path)
 		}
+		sort.Strings(paths)
+		groups = append(groups, packGroup{
+			standalone: standalone,
+			minPath:    paths[0],
+			paths:      paths,
+		})
 	}
 
-	return finalize(builders, skipped), nil
+	sort.SliceStable(groups, func(i, j int) bool {
+		if groups[i].standalone.chars != groups[j].standalone.chars {
+			return groups[i].standalone.chars > groups[j].standalone.chars
+		}
+		if groups[i].minPath != groups[j].minPath {
+			return groups[i].minPath < groups[j].minPath
+		}
+		return slices.Compare(groups[i].paths, groups[j].paths) < 0
+	})
+
+	bins := make([]*batchBuilder, 0, len(groups))
+	for _, grp := range groups {
+		placed := false
+		for i, bin := range bins {
+			candidate := evaluateUnion(budget, [][]domain.BatchFile{bin.files, grp.standalone.files}, manifests, true)
+			if candidate == nil {
+				continue
+			}
+			bins[i] = candidate
+			placed = true
+			break
+		}
+		if !placed {
+			bins = append(bins, grp.standalone)
+		}
+	}
+	return bins, skipped
+}
+
+// evaluateUnion builds a batch from the deduplicated union of the given file
+// sets. It returns nil when the files alone exceed the budget, or when
+// requireAllManifests is true and the relevant manifests do not fit with them.
+// When requireAllManifests is false, relevant manifests are attached in
+// priority order while they fit the remaining budget.
+func evaluateUnion(budget int, fileSets [][]domain.BatchFile, manifests []domain.ManifestFile, requireAllManifests bool) *batchBuilder {
+	b := newBatchBuilder(budget)
+	for _, set := range fileSets {
+		for _, f := range set {
+			b.addBatchFile(f)
+		}
+	}
+	if b.chars > budget {
+		return nil
+	}
+	relevant := relevantManifests(b.files, manifests)
+	if requireAllManifests {
+		total := b.chars
+		for _, m := range relevant {
+			total += itemCost(len(m.Content))
+		}
+		if total > budget {
+			return nil
+		}
+		for _, m := range relevant {
+			b.addManifest(m)
+		}
+		return b
+	}
+	for _, m := range relevant {
+		if b.manifestFits(itemCost(len(m.Content))) {
+			b.addManifest(m)
+		}
+	}
+	return b
+}
+
+// relevantManifests returns the manifests applicable to files, ordered by
+// proximity (deeper ancestor directories first) and then by path. Manifests
+// with a matching ecosystem are included only when they are at the root or in
+// an ancestor directory of a file that uses that ecosystem.
+func relevantManifests(files []domain.BatchFile, manifests []domain.ManifestFile) []domain.ManifestFile {
+	type rankedManifest struct {
+		manifest domain.ManifestFile
+		depth    int
+	}
+	neededEcosystems := map[string]bool{}
+	for _, f := range files {
+		for _, eco := range languageEcosystems[f.Language] {
+			neededEcosystems[eco] = true
+		}
+	}
+	ranked := make([]rankedManifest, 0, len(manifests))
+	for _, m := range manifests {
+		if !neededEcosystems[m.Ecosystem] {
+			continue
+		}
+		dir := manifestDir(m.Path)
+		if dir != "." && !hasFileUnderWithEcosystem(files, dir, m.Ecosystem) {
+			continue
+		}
+		ranked = append(ranked, rankedManifest{manifest: m, depth: pathDepth(dir)})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].depth != ranked[j].depth {
+			return ranked[i].depth > ranked[j].depth
+		}
+		return ranked[i].manifest.Path < ranked[j].manifest.Path
+	})
+	out := make([]domain.ManifestFile, 0, len(ranked))
+	for _, r := range ranked {
+		out = append(out, r.manifest)
+	}
+	return out
+}
+
+// manifestAppliesToBatch reports whether m is relevant to an already built
+// batch, considering both ecosystems and directory ancestry.
+func manifestAppliesToBatch(b *batchBuilder, m domain.ManifestFile) bool {
+	if !b.wantsEcosystem(m.Ecosystem) {
+		return false
+	}
+	dir := manifestDir(m.Path)
+	if dir == "." {
+		return true
+	}
+	return hasFileUnderWithEcosystem(b.files, dir, m.Ecosystem)
+}
+
+// hasFileUnderWithEcosystem reports whether any file lies beneath dir and uses
+// the manifest ecosystem.
+func hasFileUnderWithEcosystem(files []domain.BatchFile, dir, ecosystem string) bool {
+	prefix := dir + "/"
+	for _, f := range files {
+		if !languageUsesEcosystem(f.Language, ecosystem) {
+			continue
+		}
+		if strings.HasPrefix(f.Path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// languageUsesEcosystem reports whether language maps to ecosystem.
+func languageUsesEcosystem(language, ecosystem string) bool {
+	for _, eco := range languageEcosystems[language] {
+		if eco == ecosystem {
+			return true
+		}
+	}
+	return false
+}
+
+// manifestDir returns the cleaned slash-separated directory of a manifest path.
+func manifestDir(p string) string {
+	clean := strings.Trim(path.Clean(strings.ReplaceAll(p, "\\", "/")), "/")
+	dir := path.Dir(clean)
+	if dir == "" || dir == "." {
+		return "."
+	}
+	return dir
+}
+
+// pathDepth returns the number of directory segments in a manifest directory.
+func pathDepth(dir string) int {
+	if dir == "." || dir == "" {
+		return 0
+	}
+	return strings.Count(dir, "/") + 1
 }
 
 // neighbours returns the import-graph neighbours of p (imports and importers),
@@ -201,21 +431,23 @@ func neighbours(g *graph.Graph, p string, less func(a, b string) int) []string {
 }
 
 type batchBuilder struct {
-	budget    int
-	chars     int
-	files     []domain.BatchFile
-	inBatch   map[string]bool
-	manifests []domain.ManifestFile
-	ecos      map[string]bool
-	languages map[string]bool
+	budget        int
+	chars         int
+	files         []domain.BatchFile
+	inBatch       map[string]bool
+	manifests     []domain.ManifestFile
+	manifestPaths map[string]bool
+	ecos          map[string]bool
+	languages     map[string]bool
 }
 
 func newBatchBuilder(budget int) *batchBuilder {
 	return &batchBuilder{
-		budget:    budget,
-		inBatch:   map[string]bool{},
-		ecos:      map[string]bool{},
-		languages: map[string]bool{},
+		budget:        budget,
+		inBatch:       map[string]bool{},
+		manifestPaths: map[string]bool{},
+		ecos:          map[string]bool{},
+		languages:     map[string]bool{},
 	}
 }
 
@@ -226,13 +458,20 @@ func (b *batchBuilder) fits(f domain.SourceFile) bool {
 }
 
 func (b *batchBuilder) add(f domain.SourceFile, role domain.FileRole) {
-	b.files = append(b.files, domain.BatchFile{
+	b.addBatchFile(domain.BatchFile{
 		Path:      f.Path,
 		Language:  f.Language,
 		Role:      role,
 		Content:   f.Content,
 		SizeBytes: int64(len(f.Content)),
 	})
+}
+
+func (b *batchBuilder) addBatchFile(f domain.BatchFile) {
+	if b.inBatch[f.Path] {
+		return
+	}
+	b.files = append(b.files, f)
 	b.inBatch[f.Path] = true
 	b.chars += itemCost(len(f.Content))
 	b.languages[f.Language] = true
@@ -248,7 +487,11 @@ func (b *batchBuilder) manifestFits(cost int) bool {
 }
 
 func (b *batchBuilder) addManifest(m domain.ManifestFile) {
+	if b.manifestPaths[m.Path] {
+		return
+	}
 	b.manifests = append(b.manifests, m)
+	b.manifestPaths[m.Path] = true
 	b.chars += itemCost(len(m.Content))
 }
 
