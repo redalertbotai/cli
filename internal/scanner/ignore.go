@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -121,7 +122,7 @@ func parseIgnoreLine(raw string) (ignoreRule, bool, error) {
 		return ignoreRule{}, false, nil
 	}
 	if !doublestar.ValidatePattern(line) {
-		return ignoreRule{}, false, fmt.Errorf("malformed pattern %q", line)
+		return ignoreRule{}, false, errors.New("malformed pattern")
 	}
 	rule.pattern = line
 	return rule, true, nil

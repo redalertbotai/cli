@@ -1,6 +1,9 @@
 package scanner
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestIgnoreMatcher(t *testing.T) {
 	tests := []struct {
@@ -74,6 +77,17 @@ func TestIgnoreMatcherNilIsSafe(t *testing.T) {
 func TestIgnoreMatcherMalformedPattern(t *testing.T) {
 	if _, err := NewIgnoreMatcher("[unclosed"); err == nil {
 		t.Fatal("expected error for malformed pattern")
+	}
+}
+
+func TestIgnoreMatcherMalformedErrorDoesNotEchoLine(t *testing.T) {
+	const line = "SENSITIVE_LINE_CONTENT_[unclosed"
+	_, err := NewIgnoreMatcher(line)
+	if err == nil {
+		t.Fatal("expected error for malformed pattern")
+	}
+	if strings.Contains(err.Error(), "SENSITIVE_LINE_CONTENT") {
+		t.Fatalf("error must not echo ignore line content: %v", err)
 	}
 }
 
