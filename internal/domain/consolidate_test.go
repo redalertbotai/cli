@@ -175,6 +175,40 @@ func TestConsolidateOrderAndHighest(t *testing.T) {
 	}
 }
 
+func TestConsolidateNormalizesPartialCoverage(t *testing.T) {
+	raw := RawAnalysisResult{
+		Findings: []Finding{{Fingerprint: "fp-1", Severity: SeverityHigh, File: "a.go", StartLine: 1}},
+		Dependencies: []DependencyVulnerability{
+			{Manifest: "go.mod", PackageName: "x", InstalledVersion: "1", CveID: "CVE-1", Severity: SeverityMedium},
+		},
+		Errors:   []BatchFailure{{BatchIndex: 2, AnalysisUUID: "u-2", Code: "MCP_REJECTED", Message: "failed"}},
+		Coverage: Coverage{TotalBatches: 3, CompletedBatches: 2},
+	}
+
+	got := Consolidate(raw, ReportMetadata{})
+
+	if got.Coverage.FailedBatches != 1 {
+		t.Errorf("FailedBatches = %d, want 1 derived from Errors", got.Coverage.FailedBatches)
+	}
+	if got.Coverage.CompletedBatches != 2 || got.Coverage.TotalBatches != 3 {
+		t.Errorf("Coverage = %+v, want 2/3 completed", got.Coverage)
+	}
+	if len(got.Findings) != 1 || len(got.Dependencies) != 1 || len(got.Errors) != 1 {
+		t.Errorf("partial results were not preserved: %+v", got)
+	}
+	if got.Summary.Total != 2 || got.Summary.HighestSeverity != SeverityHigh {
+		t.Errorf("summary = %+v, want both completed-batch findings summarized", got.Summary)
+	}
+
+	noTotal := Consolidate(RawAnalysisResult{
+		Errors:   []BatchFailure{{BatchIndex: 1, Code: "MCP_TIMEOUT"}},
+		Coverage: Coverage{CompletedBatches: 2},
+	}, ReportMetadata{})
+	if noTotal.Coverage.TotalBatches != 3 || noTotal.Coverage.FailedBatches != 1 {
+		t.Errorf("derived coverage = %+v, want total=3 failed=1", noTotal.Coverage)
+	}
+}
+
 func TestDecimal(t *testing.T) {
 	tests := map[int]string{0: "0", 7: "7", 1024: "1024", -33: "-33"}
 	for n, want := range tests {

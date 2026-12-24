@@ -191,6 +191,180 @@ func writeOnlineWorkspace(t *testing.T, files map[string]string) string {
 	return root
 }
 
+// newLangCaptureServer behaves like newTestServer and records the lang field
+// sent in POST /v1/cli/analyses.
+func newLangCaptureServer(t *testing.T, items string) (*httptest.Server, func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var captured string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/auth/status":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, onlineAuthStatusBody)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/analyses":
+			var body io.Reader = r.Body
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gz, err := gzip.NewReader(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer gz.Close()
+				body = gz
+			}
+			var req struct {
+				Lang string `json:"lang"`
+			}
+			if err := json.NewDecoder(body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			captured = req.Lang
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, onlineSubmitBody)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/analyses/u-1":
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":"u-1","status":"COMPLETED","resultAvailable":true,"durationMs":1200,"items":[%s],"dependencies":[]}`, items)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not found"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return captured
+	}
+}
+
+func TestScanOnlineLangPrecedenceAndPayload(t *testing.T) {
+	tests := []struct {
+		name       string
+		configYAML string
+		envLang    string
+		flagLang   string
+		wantLang   string
+	}{
+		{name: "default", wantLang: "en"},
+		{name: "config", configYAML: "lang: pt-BR\n", wantLang: "pt-BR"},
+		{name: "env overrides config", configYAML: "lang: en\n", envLang: "pt", wantLang: "pt-BR"},
+		{name: "flag overrides env and config", configYAML: "lang: pt-BR\n", envLang: "pt-BR", flagLang: "en", wantLang: "en"},
+		{name: "pt alias normalizes", flagLang: "pt", wantLang: "pt-BR"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := writeOnlineWorkspace(t, map[string]string{"main.go": "package main\nfunc main(){}\n"})
+			home := t.TempDir()
+			if tc.configYAML != "" {
+				if err := os.WriteFile(config.FilePath(home), []byte(tc.configYAML), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			srv, capturedLang := newLangCaptureServer(t, "")
+			deps := depsFor(t, srv, onlineAPIKey, false)
+			baseGetenv := deps.getenv
+			deps.getenv = func(key string) string {
+				switch key {
+				case config.HomeEnvVar:
+					return home
+				case config.LangEnvVar:
+					return tc.envLang
+				default:
+					return baseGetenv(key)
+				}
+			}
+
+			args := []string{"--path", root, "--format", "json", "--yes", "--fail-on", "critical"}
+			if tc.flagLang != "" {
+				args = append(args, "--lang", tc.flagLang)
+			}
+			run := execScanOnline(t, deps, args...)
+			if run.err != nil {
+				t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+			}
+			if got := capturedLang(); got != tc.wantLang {
+				t.Fatalf("payload lang = %q, want %q", got, tc.wantLang)
+			}
+		})
+	}
+}
+
+func TestScanOnlineRejectsUnsupportedLanguageBeforeAPI(t *testing.T) {
+	root := writeOnlineWorkspace(t, map[string]string{"main.go": "package main\nfunc main(){}\n"})
+	srv, posts := newTestServer(t, "")
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps, "--path", root, "--yes", "--lang", "fr")
+	if run.err == nil || !strings.Contains(run.err.Error(), "invalid --lang") {
+		t.Fatalf("error = %v, want invalid --lang error", run.err)
+	}
+	if n := posts.Load(); n != 0 {
+		t.Fatalf("server received %d submit requests, want 0", n)
+	}
+}
+
+func TestScanOnlinePortugueseReportAndPayload(t *testing.T) {
+	root := writeOnlineWorkspace(t, map[string]string{"main.go": "package main\nfunc main(){}\n"})
+	srv, capturedLang := newLangCaptureServer(t, findingJSON("HIGH", "fp-pt"))
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps, "--path", root, "--format", "markdown", "--lang", "pt", "--yes", "--fail-on", "critical")
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	for _, want := range []string{
+		"# Red Alert Bot — Relatório de Auditoria de Segurança",
+		"## Resumo Executivo",
+		"## Achados de Código e Arquitetura",
+		"## Cobertura da Análise e Arquivos Ignorados",
+	} {
+		if !strings.Contains(run.stdout, want) {
+			t.Errorf("pt-BR report missing %q:\n%s", want, run.stdout)
+		}
+	}
+	if got := capturedLang(); got != "pt-BR" {
+		t.Fatalf("payload lang = %q, want pt-BR", got)
+	}
+}
+
+func TestScanOnlineRespectsIngressLimitsBelowDefault(t *testing.T) {
+	root := threeBatchWorkspace(t)
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/auth/status":
+			_, _ = io.WriteString(w, `{"valid":true,"tenantSlug":"acme","plan":"pro","quotaRemaining":42,"maxPayloadChars":500000}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/analysis/ingress-limits":
+			_, _ = io.WriteString(w, `{"maxDiffChars":200000,"maxPayloadChars":1500,"maxRelatedContextItems":30,"maxRelatedContextChars":60000}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/analyses":
+			posts.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, onlineSubmitBody)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/analyses/u-1":
+			_, _ = io.WriteString(w, `{"analysisUuid":"u-1","status":"COMPLETED","resultAvailable":true,"durationMs":10,"items":[],"dependencies":[]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not found"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps, "--path", root, "--format", "json", "--yes", "--fail-on", "critical")
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	if got := posts.Load(); got != 3 {
+		t.Fatalf("submitted batches = %d, want 3 under ingress maxPayloadChars=1500", got)
+	}
+}
+
 // onlineBatchBudget is the --max-payload-chars value for the batch-guard tests.
 // Each multi-batch file costs about 800+128 characters, so two never share a
 // batch. A single file's encoded submit body stays under the budget, which the
@@ -207,6 +381,67 @@ func multiBatchWorkspace(t *testing.T) string {
 		files[fmt.Sprintf("pkg%d/x.go", i)] = fmt.Sprintf("package p%d\n// %s\n", i, filler)
 	}
 	return writeOnlineWorkspace(t, files)
+}
+
+// threeBatchWorkspace returns a workspace whose three files sit in distinct
+// directories, yielding three batches under onlineBatchBudget.
+func threeBatchWorkspace(t *testing.T) string {
+	t.Helper()
+	filler := strings.Repeat("x", 800)
+	files := make(map[string]string, 3)
+	for i := 1; i <= 3; i++ {
+		files[fmt.Sprintf("pkg%d/x.go", i)] = fmt.Sprintf("package p%d\n// %s\n", i, filler)
+	}
+	return writeOnlineWorkspace(t, files)
+}
+
+// newPartialBatchServer serves three analyses keyed by batchIndex: batches 1
+// and 3 complete with distinct findings and batch 2 fails with MCP_REJECTED.
+func newPartialBatchServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/auth/status":
+			_, _ = io.WriteString(w, onlineAuthStatusBody)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/analyses":
+			var body io.Reader = r.Body
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gz, err := gzip.NewReader(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer gz.Close()
+				body = gz
+			}
+			var req struct {
+				BatchIndex int `json:"batchIndex"`
+			}
+			if err := json.NewDecoder(body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			uuid := fmt.Sprintf("u-%d", req.BatchIndex)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":%q,"status":"QUEUED","statusUrl":"/v1/cli/analyses/%s","replayed":false,"pollAfterMs":1}`, uuid, uuid)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/cli/analyses/"):
+			uuid := strings.TrimPrefix(r.URL.Path, "/v1/cli/analyses/")
+			if uuid == "u-2" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprintf(w, `{"analysisUuid":%q,"status":"FAILED","errorCode":"MCP_REJECTED","resultAvailable":false,"durationMs":10}`, uuid)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":%q,"status":"COMPLETED","resultAvailable":true,"durationMs":20,"items":[%s],"dependencies":[]}`,
+				uuid, findingJSON("HIGH", "fp-batch-"+strings.TrimPrefix(uuid, "u-")))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not found"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 func TestScanOnlineEndToEnd(t *testing.T) {
@@ -279,6 +514,81 @@ func TestScanOnlineJSONFormat(t *testing.T) {
 	}
 	if report.Coverage.BatchesExecuted < 1 {
 		t.Fatalf("coverage.batchesExecuted = %d, want >= 1", report.Coverage.BatchesExecuted)
+	}
+}
+
+func TestScanOnlinePartialFailureRendersCompletedBatches(t *testing.T) {
+	root := threeBatchWorkspace(t)
+	srv := newPartialBatchServer(t)
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps, "--path", root, "--format", "json", "--yes",
+		"--concurrency", "1", "--max-payload-chars", onlineBatchBudget, "--fail-on", "critical")
+	if run.err == nil {
+		t.Fatalf("partial scan succeeded, want error\nstdout:\n%s", run.stdout)
+	}
+	if got := ExitCode(run.err); got != ExitFailure {
+		t.Fatalf("exit code = %d, want %d (err: %v)", got, ExitFailure, run.err)
+	}
+	if !strings.Contains(run.err.Error(), "MCP_REJECTED") {
+		t.Fatalf("error = %q, want partial failure with MCP_REJECTED", run.err)
+	}
+
+	var report struct {
+		Findings []struct {
+			Fingerprint string `json:"fingerprint"`
+			Severity    string `json:"severity"`
+		} `json:"findings"`
+		Coverage struct {
+			BatchesTotal     int `json:"batchesTotal"`
+			BatchesCompleted int `json:"batchesCompleted"`
+			BatchesFailed    int `json:"batchesFailed"`
+		} `json:"coverage"`
+		Errors []struct {
+			BatchIndex int    `json:"batchIndex"`
+			Code       string `json:"code"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(run.stdout), &report); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", err, run.stdout)
+	}
+	if len(report.Findings) != 2 {
+		t.Fatalf("findings = %d, want 2 from completed batches:\n%s", len(report.Findings), run.stdout)
+	}
+	gotFingerprints := map[string]bool{}
+	for _, f := range report.Findings {
+		gotFingerprints[f.Fingerprint] = true
+	}
+	for _, want := range []string{"fp-batch-1", "fp-batch-3"} {
+		if !gotFingerprints[want] {
+			t.Errorf("findings missing %q: %+v", want, report.Findings)
+		}
+	}
+	if report.Coverage.BatchesTotal != 3 || report.Coverage.BatchesCompleted != 2 || report.Coverage.BatchesFailed != 1 {
+		t.Errorf("coverage = %+v, want total=3 completed=2 failed=1", report.Coverage)
+	}
+	if len(report.Errors) != 1 || report.Errors[0].BatchIndex != 2 || report.Errors[0].Code != "MCP_REJECTED" {
+		t.Errorf("errors = %+v, want batch 2 MCP_REJECTED", report.Errors)
+	}
+}
+
+func TestScanOnlinePartialFailureReportsGateAndFailure(t *testing.T) {
+	root := threeBatchWorkspace(t)
+	srv := newPartialBatchServer(t)
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps, "--path", root, "--yes", "--concurrency", "1",
+		"--max-payload-chars", onlineBatchBudget, "--fail-on", "high")
+	if got := ExitCode(run.err); got != ExitFailOnGate {
+		t.Fatalf("exit code = %d, want %d (err: %v)", got, ExitFailOnGate, run.err)
+	}
+	if run.err == nil {
+		t.Fatal("partial scan with gate tripped returned nil error")
+	}
+	for _, want := range []string{"partial scan: 2/3 batches completed", "MCP_REJECTED", ErrFailOnGate.Error()} {
+		if !strings.Contains(run.err.Error(), want) {
+			t.Errorf("combined error missing %q: %v", want, run.err)
+		}
 	}
 }
 
@@ -536,4 +846,106 @@ func TestScanCompressionEndToEnd(t *testing.T) {
 	if string(got.Findings) != string(want.Findings) || len(got.Findings) == 0 {
 		t.Fatalf("findings differ between compressed and uncompressed runs:\n%s\n%s", got.Findings, want.Findings)
 	}
+}
+
+func TestScanOnlineRedactsFlagLLMAPIKeyInReport(t *testing.T) {
+	const secret = "sk-byok-flag-secret-7d1e"
+	root := writeOnlineWorkspace(t, map[string]string{"main.go": "package main\nfunc main(){}\n"})
+	items := fmt.Sprintf(`{"fingerprint":"fp-byok","severity":"HIGH","filePath":"src/A.java","startLine":1,"endLine":2,"ruleId":"R1","title":"leak %s","description":"key %s","recommendation":"none","status":"OPEN"}`, secret, secret)
+	srv, _ := newTestServer(t, items)
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps,
+		"--path", root, "--format", "markdown", "--yes", "--fail-on", "critical",
+		"--llm-base-url", "https://llm.example.com/v1",
+		"--llm-api-key", secret,
+		"--llm-model", "test-model",
+	)
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	if strings.Contains(run.stdout, secret) || strings.Contains(run.stderr, secret) {
+		t.Fatalf("BYOK flag key leaked:\nstdout:\n%s\nstderr:\n%s", run.stdout, run.stderr)
+	}
+	if !strings.Contains(run.stdout, "[REDACTED]") {
+		t.Fatalf("report has no redaction marker:\n%s", run.stdout)
+	}
+}
+
+// newIngressLimitsServer answers ingress limits with body and counts submitted
+// batches on a fixed accepted/polled analysis UUID.
+func newIngressLimitsServer(t *testing.T, limitsBody string) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/auth/status":
+			_, _ = io.WriteString(w, onlineAuthStatusBody)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/analysis/ingress-limits":
+			_, _ = io.WriteString(w, limitsBody)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/analyses":
+			posts.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, onlineSubmitBody)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/analyses/u-1":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"analysisUuid":"u-1","status":"COMPLETED","resultAvailable":true,"durationMs":10,"items":[],"dependencies":[]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not found"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &posts
+}
+
+func TestScanOnlineUsesDynamicMaxDiffChars(t *testing.T) {
+	root := threeBatchWorkspace(t)
+	srv, posts := newIngressLimitsServer(t, `{"maxDiffChars":1300,"maxPayloadChars":500000}`)
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps, "--path", root, "--yes", "--fail-on", "critical", "--format", "json")
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	if got := posts.Load(); got != 3 {
+		t.Fatalf("submitted batches = %d, want 3 under dynamic maxDiffChars=1300", got)
+	}
+}
+
+func TestScanOnlineMaxBatchCharsEnvAndFlagClamp(t *testing.T) {
+	t.Run("env overrides dynamic budget when lower", func(t *testing.T) {
+		root := threeBatchWorkspace(t)
+		srv, posts := newIngressLimitsServer(t, `{"maxDiffChars":200000,"maxPayloadChars":500000}`)
+		deps := depsFor(t, srv, onlineAPIKey, false)
+		baseGetenv := deps.getenv
+		deps.getenv = func(key string) string {
+			if key == config.MaxBatchCharsEnvVar {
+				return "1300"
+			}
+			return baseGetenv(key)
+		}
+		run := execScanOnline(t, deps, "--path", root, "--yes", "--fail-on", "critical", "--format", "json")
+		if run.err != nil {
+			t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+		}
+		if got := posts.Load(); got != 3 {
+			t.Fatalf("submitted batches = %d, want 3 under REDALERT_MAX_BATCH_CHARS=1300", got)
+		}
+	})
+
+	t.Run("flag above API value is clamped to the API limit", func(t *testing.T) {
+		root := threeBatchWorkspace(t)
+		srv, posts := newIngressLimitsServer(t, `{"maxDiffChars":1300,"maxPayloadChars":500000}`)
+		deps := depsFor(t, srv, onlineAPIKey, false)
+		run := execScanOnline(t, deps, "--path", root, "--yes", "--fail-on", "critical",
+			"--format", "json", "--max-batch-chars", "999999")
+		if run.err != nil {
+			t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+		}
+		if got := posts.Load(); got != 3 {
+			t.Fatalf("submitted batches = %d, want 3 after clamping --max-batch-chars to maxDiffChars=1300", got)
+		}
+	})
 }

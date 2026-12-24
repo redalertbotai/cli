@@ -33,6 +33,11 @@ type RenderOptions struct {
 	Version string
 	// GeneratedAt is the report timestamp, rendered in UTC.
 	GeneratedAt time.Time
+	// Lang selects the Markdown/Terminal message catalog ("en" or "pt-BR").
+	// Empty selects "en".
+	Lang string
+	// Redactor masks secrets in report output. Nil uses pattern-only redaction.
+	Redactor *domain.Redactor
 }
 
 // Renderer writes a consolidated report in one output format.
@@ -65,31 +70,60 @@ func redactText(s string) string {
 	return defaultRedactor.Redact(s)
 }
 
-// redactReport returns a copy of r whose free-text fields are redacted. The
-// caller's slices are never mutated. Redacted fields: finding Title,
-// Description, Impact and Recommendation; dependency Summary; batch failure
-// Message.
-func redactReport(r domain.ConsolidatedReport) domain.ConsolidatedReport {
+// redactReport returns a copy of r whose user-facing fields are redacted with
+// redactor (or the pattern-only default when nil). The caller's slices are
+// never mutated.
+func redactReport(r domain.ConsolidatedReport, redactor *domain.Redactor) domain.ConsolidatedReport {
+	redact := func(s string) string {
+		if redactor != nil {
+			return redactor.Redact(s)
+		}
+		return redactText(s)
+	}
+	r.Metadata.Scope = redact(r.Metadata.Scope)
+	r.Metadata.Branch = redact(r.Metadata.Branch)
+	r.Metadata.CommitSHA = redact(r.Metadata.CommitSHA)
+	stacks := make([]string, len(r.Metadata.Stacks))
+	for i, s := range r.Metadata.Stacks {
+		stacks[i] = redact(s)
+	}
+	r.Metadata.Stacks = stacks
+
 	findings := make([]domain.Finding, 0, len(r.Findings))
 	for _, f := range r.Findings {
-		f.Title = redactText(f.Title)
-		f.Description = redactText(f.Description)
-		f.Impact = redactText(f.Impact)
-		f.Recommendation = redactText(f.Recommendation)
+		f.File = redact(f.File)
+		f.Title = redact(f.Title)
+		f.Description = redact(f.Description)
+		f.Impact = redact(f.Impact)
+		f.Recommendation = redact(f.Recommendation)
 		findings = append(findings, f)
 	}
 
 	deps := make([]domain.DependencyVulnerability, 0, len(r.Dependencies))
 	for _, d := range r.Dependencies {
-		d.Summary = redactText(d.Summary)
+		d.Manifest = redact(d.Manifest)
+		d.PackageName = redact(d.PackageName)
+		d.InstalledVersion = redact(d.InstalledVersion)
+		d.FixedVersion = redact(d.FixedVersion)
+		d.CveID = redact(d.CveID)
+		d.Summary = redact(d.Summary)
 		deps = append(deps, d)
 	}
 
 	errs := make([]domain.BatchFailure, 0, len(r.Errors))
 	for _, e := range r.Errors {
-		e.Message = redactText(e.Message)
+		e.Code = redact(e.Code)
+		e.Message = redact(e.Message)
 		errs = append(errs, e)
 	}
+
+	skipped := make([]domain.SkippedFile, len(r.Coverage.Skipped))
+	for i, s := range r.Coverage.Skipped {
+		s.Path = redact(s.Path)
+		s.Reason = redact(s.Reason)
+		skipped[i] = s
+	}
+	r.Coverage.Skipped = skipped
 
 	r.Findings = findings
 	r.Dependencies = deps

@@ -2,7 +2,9 @@ package scanner
 
 import (
 	"bytes"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/redalertbotai/cli/internal/domain"
 )
@@ -28,6 +30,9 @@ func DetectStacks(files []domain.SourceFile, manifests []domain.ManifestFile) []
 	add := func(s domain.Stack) { found[s] = struct{}{} }
 
 	for _, m := range manifests {
+		if isTestFixturePath(m.Path) {
+			continue
+		}
 		switch m.Ecosystem {
 		case EcosystemGo:
 			add(stackGo)
@@ -53,6 +58,9 @@ func DetectStacks(files []domain.SourceFile, manifests []domain.ManifestFile) []
 		}
 	}
 	for _, f := range files {
+		if isTestFixturePath(f.Path) {
+			continue
+		}
 		switch f.Language {
 		case "go":
 			add(stackGo)
@@ -71,4 +79,16 @@ func DetectStacks(files []domain.SourceFile, manifests []domain.ManifestFile) []
 	}
 	sort.Slice(stacks, func(i, j int) bool { return stacks[i] < stacks[j] })
 	return stacks
+}
+
+// isTestFixturePath reports whether rel lives under a testdata/ directory.
+// Fixture trees are not part of the primary source and must not inflate the
+// detected stack list.
+func isTestFixturePath(rel string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "testdata" {
+			return true
+		}
+	}
+	return false
 }

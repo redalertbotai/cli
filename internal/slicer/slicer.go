@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/redalertbotai/cli/internal/domain"
@@ -28,16 +29,23 @@ import (
 	"github.com/redalertbotai/cli/internal/slicer/packer"
 )
 
+const maxTSConfigBytes = 1 << 20
+
 // PackOptions configures a slicing run.
 //
 // MaxPayloadChars is the per-batch character budget; values <= 0 select
-// packer.DefaultMaxPayloadChars. Parser extracts role and import hints per
+// packer.DefaultMaxPayloadChars. EnvelopeChars reserves the serialized request
+// envelope around the files and manifests arrays; values <= 0 select
+// packer.DefaultEnvelopeChars. Parser extracts role and import hints per
 // file; nil selects the Tree-sitter backed parser in slicer/ast. Logger receives
 // high-level diagnostics only (counts and timings) and never file content; nil
 // discards logs. Root is the workspace directory used to locate tsconfig.json;
 // an empty Root skips alias loading and the fallback "@/*" -> "./src/*" applies.
 type PackOptions struct {
 	MaxPayloadChars int
+	EnvelopeChars   int
+	MaxFiles        int
+	MaxManifests    int
 	Parser          domain.Parser
 	Logger          *slog.Logger
 	Root            string
@@ -119,9 +127,31 @@ func PackBatches(sl Sliced, manifests []domain.ManifestFile, opts PackOptions) (
 	}
 
 	start := time.Now()
-	plan, err := packer.PackBatches(sl.graph, sl.files, sl.metas, manifests, packer.Options{MaxPayloadChars: budget})
+	plan, err := packer.PackBatches(sl.graph, sl.files, sl.metas, manifests, packer.Options{
+		MaxPayloadChars: budget,
+		EnvelopeChars:   opts.EnvelopeChars,
+		MaxFiles:        opts.MaxFiles,
+		MaxManifests:    opts.MaxManifests,
+	})
 	if err != nil {
 		return domain.BatchPlan{}, fmt.Errorf("pack batches: %w", err)
+	}
+	originalLen := make(map[string]int, len(sl.files))
+	for _, f := range sl.files {
+		originalLen[f.Path] = len(f.Content)
+	}
+	warnedTruncated := map[string]bool{}
+	for _, batch := range plan.Batches {
+		for _, f := range batch.Files {
+			if orig, ok := originalLen[f.Path]; ok && len(f.Content) < orig && !warnedTruncated[f.Path] {
+				warnedTruncated[f.Path] = true
+				logger.Warn("file truncated to fit batch budget",
+					"path", f.Path,
+					"original_bytes", orig,
+					"kept_bytes", len(f.Content),
+				)
+			}
+		}
 	}
 	for _, s := range plan.Skipped {
 		logger.Warn("file skipped by batch budget", "path", s.Path, "reason", string(s.Reason))
@@ -160,11 +190,32 @@ func resolveGraphOptions(root string, manifests []domain.ManifestFile) (graph.Op
 	if root == "" {
 		return opt, nil
 	}
-	raw, err := os.ReadFile(filepath.Join(root, "tsconfig.json"))
+	root = filepath.Clean(root)
+	tsconfig := filepath.Join(root, "tsconfig.json")
+	rel, err := filepath.Rel(root, tsconfig)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return opt, nil
+	}
+	info, err := os.Lstat(tsconfig)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return opt, nil
 		}
+		return graph.Options{}, fmt.Errorf("read tsconfig.json: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return opt, nil
+	}
+	f, err := os.Open(tsconfig)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return opt, nil
+		}
+		return graph.Options{}, fmt.Errorf("read tsconfig.json: %w", err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxTSConfigBytes))
+	if err != nil {
 		return graph.Options{}, fmt.Errorf("read tsconfig.json: %w", err)
 	}
 	opt.BaseURL, opt.Paths = ast.LoadTSAliases(raw)

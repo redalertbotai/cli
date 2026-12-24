@@ -9,9 +9,6 @@ import (
 	"github.com/redalertbotai/cli/internal/domain"
 )
 
-// markdownTitle is the first line of every Markdown report (brain-sec template).
-const markdownTitle = "# Red Alert Bot — Security Audit Report"
-
 // mdBlockMarkers are ASCII characters that start a Markdown block construct
 // (heading, quote, list, table, rule, HTML, admonition or link) when they open
 // a line. Free-text lines beginning with one of them are backslash-escaped.
@@ -35,23 +32,24 @@ var mdInlineReplacer = strings.NewReplacer(
 // it never contains ANSI escape sequences, regardless of RenderOptions.
 type markdownRenderer struct {
 	opts RenderOptions
+	text *reportCatalog
 }
 
 func newMarkdownRenderer(opts RenderOptions) Renderer {
-	return markdownRenderer{opts: opts}
+	return markdownRenderer{opts: opts, text: catalogFor(opts.Lang)}
 }
 
 // Render writes the full Markdown document. The document is built in memory
 // and written once, so a failed write never leaves a partial buffer behind.
 func (m markdownRenderer) Render(w io.Writer, r domain.ConsolidatedReport) error {
-	r = redactReport(r)
+	r = redactReport(r, m.opts.Redactor)
 	var b strings.Builder
 
-	writeMarkdownHeader(&b, r.Metadata, m.opts)
-	writeMarkdownExecutiveSummary(&b, r)
-	writeMarkdownSCA(&b, r.Dependencies)
-	writeMarkdownFindings(&b, r.Findings)
-	writeMarkdownCoverage(&b, r.Coverage, r.Errors)
+	writeMarkdownHeader(&b, r.Metadata, m.opts, m.text)
+	writeMarkdownExecutiveSummary(&b, r, m.text)
+	writeMarkdownSCA(&b, r.Dependencies, m.text)
+	writeMarkdownFindings(&b, r.Findings, m.text)
+	writeMarkdownCoverage(&b, r.Coverage, r.Errors, m.text)
 
 	if _, err := io.WriteString(w, b.String()); err != nil {
 		return fmt.Errorf("write markdown report: %w", err)
@@ -59,12 +57,12 @@ func (m markdownRenderer) Render(w io.Writer, r domain.ConsolidatedReport) error
 	return nil
 }
 
-func writeMarkdownHeader(b *strings.Builder, m domain.ReportMetadata, opts RenderOptions) {
-	b.WriteString(markdownTitle + "\n\n")
-	fmt.Fprintf(b, "- **Date (UTC):** %s\n", opts.GeneratedAt.UTC().Format(time.RFC3339))
-	fmt.Fprintf(b, "- **Scope:** %s\n", inlineOrDash(m.Scope))
-	fmt.Fprintf(b, "- **Branch:** %s\n", inlineOrDash(m.Branch))
-	fmt.Fprintf(b, "- **Commit SHA:** %s\n", inlineOrDash(m.CommitSHA))
+func writeMarkdownHeader(b *strings.Builder, m domain.ReportMetadata, opts RenderOptions, text *reportCatalog) {
+	b.WriteString(text.markdownTitle + "\n\n")
+	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownDate, opts.GeneratedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownScope, inlineOrDash(m.Scope))
+	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownBranch, inlineOrDash(m.Branch))
+	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownCommitSHA, inlineOrDash(m.CommitSHA))
 
 	stacks := make([]string, 0, len(m.Stacks))
 	for _, s := range m.Stacks {
@@ -73,20 +71,20 @@ func writeMarkdownHeader(b *strings.Builder, m domain.ReportMetadata, opts Rende
 		}
 	}
 	if len(stacks) == 0 {
-		b.WriteString("- **Stacks:** none detected\n")
+		fmt.Fprintf(b, "- **%s:** %s\n", text.markdownStacks, text.markdownNoneDetected)
 	} else {
-		fmt.Fprintf(b, "- **Stacks:** %s\n", strings.Join(stacks, ", "))
+		fmt.Fprintf(b, "- **%s:** %s\n", text.markdownStacks, strings.Join(stacks, ", "))
 	}
 	if v := escapeMDInline(opts.Version); v != "" {
-		fmt.Fprintf(b, "- **Generator:** redalert v%s\n", v)
+		fmt.Fprintf(b, "- **%s:** redalert v%s\n", text.markdownGenerator, v)
 	}
 	b.WriteString("\n")
 }
 
-func writeMarkdownExecutiveSummary(b *strings.Builder, r domain.ConsolidatedReport) {
+func writeMarkdownExecutiveSummary(b *strings.Builder, r domain.ConsolidatedReport, text *reportCatalog) {
 	s := r.Summary
-	b.WriteString("## Executive Summary\n\n")
-	b.WriteString("| Severity | Count |\n")
+	fmt.Fprintf(b, "## %s\n\n", text.markdownSummary)
+	fmt.Fprintf(b, "| %s | %s |\n", text.markdownSeverityHeader, text.markdownCountHeader)
 	b.WriteString("| --- | ---: |\n")
 	rows := []struct {
 		sev   domain.Severity
@@ -100,46 +98,46 @@ func writeMarkdownExecutiveSummary(b *strings.Builder, r domain.ConsolidatedRepo
 	for _, row := range rows {
 		fmt.Fprintf(b, "| %s | %d |\n", row.sev.String(), row.count)
 	}
-	fmt.Fprintf(b, "| **TOTAL** | **%d** |\n\n", s.Total)
-	fmt.Fprintf(b, "**Highest severity:** %s\n\n", s.HighestSeverity.String())
-	b.WriteString("**Overall posture:** " + postureText(r) + "\n\n")
+	fmt.Fprintf(b, "| **%s** | **%d** |\n\n", text.markdownTotalLabel, s.Total)
+	fmt.Fprintf(b, "**%s:** %s\n\n", text.markdownHighestLabel, s.HighestSeverity.String())
+	fmt.Fprintf(b, "**%s:** %s\n\n", text.markdownPostureLabel, postureText(r, text))
 }
 
 // postureText summarizes the risk level and flags incomplete analyses.
-func postureText(r domain.ConsolidatedReport) string {
-	var text string
+func postureText(r domain.ConsolidatedReport, text *reportCatalog) string {
+	var body string
 	switch {
 	case r.Summary.Total == 0:
-		text = "No dependency vulnerabilities or code findings were identified in this scan."
+		body = text.postureNoFindings
 	case r.Summary.HighestSeverity == domain.SeverityCritical:
-		text = "Critical risk. Immediate remediation is required before release."
+		body = text.postureCritical
 	case r.Summary.HighestSeverity == domain.SeverityHigh:
-		text = "High risk. Remediation should be prioritized."
+		body = text.postureHigh
 	case r.Summary.HighestSeverity == domain.SeverityMedium:
-		text = "Medium risk. Remediation is recommended."
+		body = text.postureMedium
 	case r.Summary.HighestSeverity == domain.SeverityLow:
-		text = "Low risk. Minor hardening is recommended."
+		body = text.postureLow
 	default:
-		text = "Findings were reported without a severity ranking."
+		body = text.postureUnknown
 	}
 	if r.Coverage.FailedBatches > 0 {
-		text += fmt.Sprintf(" The analysis is incomplete: %d batch(es) failed.", r.Coverage.FailedBatches)
+		body += fmt.Sprintf(text.postureIncompleteFmt, r.Coverage.FailedBatches)
 	}
-	return text
+	return body
 }
 
-func writeMarkdownSCA(b *strings.Builder, deps []domain.DependencyVulnerability) {
-	b.WriteString("## Dependency Vulnerabilities (SCA)\n\n")
+func writeMarkdownSCA(b *strings.Builder, deps []domain.DependencyVulnerability, text *reportCatalog) {
+	fmt.Fprintf(b, "## %s\n\n", text.markdownSCA)
 	if len(deps) == 0 {
-		b.WriteString("No dependency vulnerabilities (SCA) were found in the scanned manifests.\n\n")
+		b.WriteString(text.markdownNoDeps + "\n\n")
 		return
 	}
-	b.WriteString("| Manifest | Package | Current Version | Fixed Version | CVE | Severity |\n")
+	b.WriteString(text.markdownSCAHeader + "\n")
 	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
 	for _, d := range deps {
 		fixed := escapeMDInline(d.FixedVersion)
 		if fixed == "" {
-			fixed = "No fix available"
+			fixed = text.noFixAvailable
 		}
 		fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s |\n",
 			inlineOrDash(d.Manifest),
@@ -153,43 +151,43 @@ func writeMarkdownSCA(b *strings.Builder, deps []domain.DependencyVulnerability)
 	b.WriteString("\n")
 }
 
-func writeMarkdownFindings(b *strings.Builder, findings []domain.Finding) {
-	b.WriteString("## Code & Architecture Findings\n\n")
+func writeMarkdownFindings(b *strings.Builder, findings []domain.Finding, text *reportCatalog) {
+	fmt.Fprintf(b, "## %s\n\n", text.markdownFindings)
 	if len(findings) == 0 {
-		b.WriteString("No code or architecture findings were identified.\n\n")
+		b.WriteString(text.markdownNoFindings + "\n\n")
 		return
 	}
 	for _, f := range findings {
-		writeMarkdownFinding(b, f)
+		writeMarkdownFinding(b, f, text)
 	}
 }
 
-func writeMarkdownFinding(b *strings.Builder, f domain.Finding) {
+func writeMarkdownFinding(b *strings.Builder, f domain.Finding, text *reportCatalog) {
 	title := escapeMDInline(f.Title)
 	if title == "" {
-		title = "(untitled finding)"
+		title = text.untitledFinding
 	}
 	heading := fmt.Sprintf("### [%s] %s", f.Severity.String(), title)
 	if cat := escapeMDInline(f.Category); cat != "" {
 		heading += " (" + cat + ")"
 	}
 	b.WriteString(heading + "\n\n")
-	fmt.Fprintf(b, "- **Location:** %s\n", markdownLocation(f))
+	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownLocation, markdownLocation(f, text))
 	if f.Occurrences > 1 {
-		fmt.Fprintf(b, "- **Occurrences:** %d\n", f.Occurrences)
+		fmt.Fprintf(b, "- **%s:** %d\n", text.markdownOccurrences, f.Occurrences)
 	}
 	b.WriteString("\n")
 
-	writeMarkdownSection(b, "Technical Analysis & Exploitation Vector", f.Description)
-	writeMarkdownSection(b, "Real-World Impact", f.Impact)
-	writeMarkdownSection(b, "Suggested Remediation", f.Recommendation)
+	writeMarkdownSection(b, text.markdownAnalysis, f.Description, text)
+	writeMarkdownSection(b, text.markdownImpact, f.Impact, text)
+	writeMarkdownSection(b, text.markdownRemediation, f.Recommendation, text)
 }
 
 // markdownLocation renders the finding position as Markdown inline text.
-func markdownLocation(f domain.Finding) string {
+func markdownLocation(f domain.Finding, text *reportCatalog) string {
 	file := escapeMDInline(f.File)
 	if file == "" {
-		file = "(no file)"
+		file = text.noFile
 	}
 	if f.StartLine <= 0 {
 		return file
@@ -202,24 +200,24 @@ func markdownLocation(f domain.Finding) string {
 
 // writeMarkdownSection writes a bold label followed by its escaped paragraph
 // text. Empty fields keep the section visible with an explicit placeholder.
-func writeMarkdownSection(b *strings.Builder, label, text string) {
+func writeMarkdownSection(b *strings.Builder, label, text string, catalog *reportCatalog) {
 	body := escapeMD(text)
 	if body == "" {
-		body = "_Not provided._"
+		body = catalog.notProvided
 	}
 	fmt.Fprintf(b, "**%s**\n\n%s\n\n", label, body)
 }
 
-func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure) {
-	b.WriteString("## Scan Coverage & Skipped Files\n\n")
-	fmt.Fprintf(b, "- **Files scanned:** %d\n", c.FilesScanned)
-	fmt.Fprintf(b, "- **Manifests scanned:** %d\n", c.ManifestsScanned)
-	fmt.Fprintf(b, "- **Batches:** %d/%d completed, %d failed\n", c.CompletedBatches, c.TotalBatches, c.FailedBatches)
-	fmt.Fprintf(b, "- **Skipped files:** %d\n\n", len(c.Skipped))
+func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure, text *reportCatalog) {
+	fmt.Fprintf(b, "## %s\n\n", text.markdownCoverage)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.markdownFiles, c.FilesScanned)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.markdownManifests, c.ManifestsScanned)
+	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownBatches, batchCoverageSummary(c, errs, text))
+	fmt.Fprintf(b, "- **%s:** %d\n\n", text.markdownSkipped, len(c.Skipped))
 
-	b.WriteString("### Skipped Files\n\n")
+	fmt.Fprintf(b, "### %s\n\n", text.markdownSkippedTitle)
 	if len(c.Skipped) == 0 {
-		b.WriteString("No files were skipped.\n\n")
+		b.WriteString(text.markdownNoSkipped + "\n\n")
 	} else {
 		for _, group := range groupSkipped(c.Skipped) {
 			fmt.Fprintf(b, "**%s** (%d):\n\n", inlineOrDash(group.reason), len(group.paths))
@@ -231,9 +229,9 @@ func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.
 	}
 
 	if len(errs) > 0 {
-		b.WriteString("### Batch Failures\n\n")
+		fmt.Fprintf(b, "### %s\n\n", text.markdownFailures)
 		for _, e := range errs {
-			fmt.Fprintf(b, "- Batch %d [%s]: %s\n", e.BatchIndex, inlineOrDash(e.Code), escapeMDInline(e.Message))
+			fmt.Fprintf(b, "- %s %d [%s]: %s\n", text.markdownBatchPrefix, e.BatchIndex, inlineOrDash(e.Code), escapeMDInline(e.Message))
 		}
 		b.WriteString("\n")
 	}
@@ -254,7 +252,7 @@ func neutralizeFences(s string) string {
 // of leading indentation (which would open a code block) and lines that open
 // block constructs are backslash-escaped. Runs of blank lines collapse to one.
 func escapeMD(s string) string {
-	s = neutralizeFences(redactText(s))
+	s = neutralizeFences(domain.SanitizeControl(redactText(s)))
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 
@@ -279,6 +277,9 @@ func escapeMD(s string) string {
 // escapeBlockLine neutralizes a single non-empty line that could start a
 // Markdown block construct (heading, quote, list item, table, rule, ordered list).
 func escapeBlockLine(line string) string {
+	if strings.HasPrefix(line, "**") {
+		return line
+	}
 	if strings.IndexByte(mdBlockMarkers, line[0]) >= 0 {
 		return `\` + line
 	}
@@ -305,9 +306,13 @@ func orderedMarkerIndex(line string) int {
 // as a table cell, heading or file path. All whitespace, including newlines,
 // collapses to single spaces, and inline Markdown syntax is backslash-escaped.
 func escapeMDInline(s string) string {
-	s = neutralizeFences(redactText(s))
+	s = neutralizeFences(domain.SanitizeControl(redactText(s)))
 	s = strings.Join(strings.Fields(s), " ")
-	return mdInlineReplacer.Replace(s)
+	// Preserve bold-emphasis markers (**text**) instead of escaping each star.
+	const placeholder = "\x00BOLD\x00"
+	s = strings.ReplaceAll(s, "**", placeholder)
+	s = mdInlineReplacer.Replace(s)
+	return strings.ReplaceAll(s, placeholder, "**")
 }
 
 // inlineOrDash returns the escaped inline value, or "-" when it is empty.

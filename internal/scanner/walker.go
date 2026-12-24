@@ -14,9 +14,6 @@ import (
 	"github.com/redalertbotai/cli/internal/domain"
 )
 
-// ignoreFiles are the root-level ignore files read before the walk.
-var ignoreFiles = []string{".gitignore", ".redalertignore"}
-
 // ScanOptions configures a workspace scan.
 type ScanOptions struct {
 	// Root is the workspace directory to scan.
@@ -63,7 +60,7 @@ func Scan(ctx context.Context, opts ScanOptions) (domain.ScanResult, error) {
 	root := filepath.Clean(opts.Root)
 
 	if opts.Scope == domain.ScopeFull {
-		return Walk(ctx, os.DirFS(root), opts.MaxFileBytes)
+		return walkWithRoot(ctx, os.DirFS(root), root, opts.MaxFileBytes)
 	}
 	return scanChanged(ctx, NewGitCLI(), root, domain.GitOpts{Scope: opts.Scope, BaseRef: opts.BaseRef}, opts.MaxFileBytes)
 }
@@ -98,7 +95,7 @@ func scanChanged(ctx context.Context, git domain.GitClient, root string, opts do
 	}
 
 	fsys := os.DirFS(root)
-	matcher, err := loadIgnoreMatcher(fsys)
+	matcher, err := loadIgnoreMatcher(ctx, fsys, root)
 	if err != nil {
 		return domain.ScanResult{}, err
 	}
@@ -158,10 +155,16 @@ func repoPrefix(ctx context.Context, root string) (string, error) {
 // files are omitted from the result. Ignored directories are recorded once and
 // not descended into.
 func Walk(ctx context.Context, fsys fs.FS, maxFileBytes int64) (domain.ScanResult, error) {
+	return walkWithRoot(ctx, fsys, "", maxFileBytes)
+}
+
+// walkWithRoot is Walk with the workspace root path, when available, so Git
+// metadata sources such as worktree gitdir pointers can be resolved.
+func walkWithRoot(ctx context.Context, fsys fs.FS, root string, maxFileBytes int64) (domain.ScanResult, error) {
 	if maxFileBytes <= 0 {
 		maxFileBytes = MaxFileSizeBytes
 	}
-	matcher, err := loadIgnoreMatcher(fsys)
+	matcher, err := loadIgnoreMatcher(ctx, fsys, root)
 	if err != nil {
 		return domain.ScanResult{}, err
 	}
@@ -284,25 +287,4 @@ func finalizeResult(result *domain.ScanResult) {
 	sort.Slice(result.Manifests, func(i, j int) bool { return result.Manifests[i].Path < result.Manifests[j].Path })
 	sort.Slice(result.Skipped, func(i, j int) bool { return result.Skipped[i].Path < result.Skipped[j].Path })
 	result.Stacks = DetectStacks(result.Files, result.Manifests)
-}
-
-// loadIgnoreMatcher builds the matcher from the root ignore files. Missing files
-// are not an error.
-func loadIgnoreMatcher(fsys fs.FS) (*IgnoreMatcher, error) {
-	var contents []string
-	for _, name := range ignoreFiles {
-		data, err := fs.ReadFile(fsys, name)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("scanner: read %s: %w", name, err)
-		}
-		contents = append(contents, string(data))
-	}
-	matcher, err := NewIgnoreMatcher(contents...)
-	if err != nil {
-		return nil, fmt.Errorf("scanner: parse ignore rules: %w", err)
-	}
-	return matcher, nil
 }

@@ -150,13 +150,18 @@ submitting anything in that case.
 ## Online analysis
 
 Before any batch is submitted, `scan` calls `GET /v1/cli/auth/status` and
-applies these guards:
+`GET /v1/analysis/ingress-limits` (both authenticated with the same Bearer API
+key) and applies these guards:
 
 - **`.git/` is always ignored.** The `.git` directory is skipped during the
   walk, in any depth, for full, `--diff` and `--staged` scans. Its files are not
-  opened and do not appear in the *Skipped Files* section of the report. Other
-  defaults are not affected: `node_modules`, `target` and `.venv` are **not**
-  ignored by default; use `.redalertignore` for them.
+  opened and do not appear in the *Skipped Files* section of the report.
+  Built-in defaults also ignore dependency and environment directories such as
+  `node_modules`, `vendor`, `target`, `.venv`, `__pycache__`, `dist` and
+  `build`, plus test files (`*_test.go`, `*_test.py`, `*.test.*`, `*.spec.*`,
+  `__tests__/`) and fixture trees (`testdata/`, `fixtures/`) at any depth, so
+  tests and fixtures do not consume the analysis budget; use `.redalertignore`
+  to re-include a path if needed.
 - **`TRIAL` plan.** If the plan is `TRIAL` and `--concurrency` was not set, the
   concurrency is reduced to `1` and a warning is printed on stderr. If you set
   `--concurrency` above `1` explicitly, the value is kept and a warning is
@@ -164,12 +169,30 @@ applies these guards:
 - **Quota check.** If `quotaRemaining` is known and lower than the number of
   batches the scan needs, the command aborts with `insufficient quota` before
   submitting any batch, so no quota is consumed partially. Exit code `1`.
-- **Gzip request compression.** Each batch payload of **1024 bytes or more** is
-  gzip-compressed in memory (`Content-Encoding: gzip`) before upload; smaller
-  payloads are sent as plain JSON. The compressed buffer is reused on retries.
-  `--max-payload-chars` is always measured on the **uncompressed** JSON, and a
-  batch still consumes one quota unit once accepted. Use `--no-compression` to
-  send plain JSON.
+- **Dynamic batch sizing (no hardcoded ceiling).** The per-batch character
+  budget comes from `maxDiffChars` returned by
+  `GET /v1/analysis/ingress-limits`, with a 15% safety margin under
+  `maxPayloadChars`: `min(maxDiffChars, floor(maxPayloadChars * 0.85))`. The
+  budget is never above the API's 2,000,000-byte uncompressed payload ceiling.
+  `250,000` characters is used **only as a fallback** when the ingress endpoint
+  is unavailable or omits `maxDiffChars`. `--max-batch-chars` /
+  `REDALERT_MAX_BATCH_CHARS` can lower the budget explicitly and is clamped to
+  the API value when the API reports one. Every batch also obeys the API guard
+  ceilings of at most **200 files** and **50 manifests**.
+- **Oversized single files.** If one file alone exceeds the batch budget, its
+  content is truncated to fit the remaining budget and a clear warning is
+  logged; it is never silently discarded. A manifest that cannot fit is listed
+  as skipped with reason `batch_budget_exceeded`.
+- **Gzip request compression.** Every batch payload is gzip-compressed in
+  memory (`Content-Encoding: gzip`) before upload; `--no-compression` sends
+  plain JSON for troubleshooting. The compressed buffer is reused on retries.
+  The character budget and the API's 2,000,000-byte ceiling are always measured
+  on the **uncompressed** JSON, and a batch still consumes one quota unit once
+  accepted.
+- **Retries with backoff.** HTTP `429` and `503` responses (and transport
+  failures) are retried with exponential backoff, honoring the `Retry-After`
+  header (seconds or HTTP-date) up to the configured cap. Terminal `4xx`
+  responses are never retried.
 - **Source handling.** Compression happens only in RAM. No `.gz` or other
   temporary file is written to disk, source code is sent only to the Red Alert
   Bot API, and nothing is retained locally after the run.
@@ -265,10 +288,12 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--staged` | `false` | Scan only files staged in the git index. Mutually exclusive with `--diff`. |
 | `--fail-on` | `high` | Lowest severity that makes the command fail: `critical`, `high`, `medium`, `low` or `none`. Exit code `2` when findings meet or exceed it. |
 | `--format` | `terminal` | Report format: `terminal`, `markdown`, `json` or `sarif`. With `--dry-run` only `terminal` is rendered. See [Report formats](#report-formats). |
+| `--lang` | `en` | Report language for Markdown and Terminal (`en` or `pt-BR`; `pt` is normalized to `pt-BR`). Also sent to the API as `lang`. Precedence: flag > `REDALERT_LANG` > `lang` in `config.yaml` > `en`. |
 | `--out <file>` | — | Write the report to a file instead of stdout. The file is created with mode `0600` (owner read/write only) and its parent directories are created when missing; a confirmation line `Report saved to <file>` goes to stderr and stdout stays empty. Works for dry-run and online scans. |
 | `--no-color` | `false` | Disable ANSI colors in terminal reports. The `NO_COLOR` environment variable has the same effect. Colors are also off when stdout is not a terminal and whenever `--out` is set. |
 | `--api-url` | unset | API base URL. HTTPS is required; plain HTTP is accepted only for `localhost` and `127.0.0.1`. |
-| `--max-payload-chars` | `500000` | Maximum serialized characters per analysis batch, counting file contents, manifests and a fixed per-item JSON overhead. The effective budget is the smaller of this value and the server-reported ceiling. Files that exceed the budget on their own are skipped with reason `batch_budget_exceeded`. Must be positive. |
+| `--max-payload-chars` | `250000` | Legacy explicit cap on serialized characters per analysis batch, counting the request envelope, file and manifest items including JSON escaping. When set explicitly it caps the dynamic budget from `GET /v1/analysis/ingress-limits`. Must be positive. |
+| `--max-batch-chars` | dynamic API limit (`250000` fallback) | Explicit per-batch character budget. Overrides the dynamic `maxDiffChars` / 85% `maxPayloadChars` limit when lower, and is clamped to the API value when the API reports one. Falls back to `REDALERT_MAX_BATCH_CHARS`; must be positive. |
 | `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`. On a `TRIAL` plan the default is reduced to `1` with a warning; an explicit value above `1` is kept but triggers a warning that it may be rate limited (HTTP `429`). |
 | `--no-compression` | `false` | Send analysis batches as plain JSON, without `Content-Encoding: gzip`. Useful for troubleshooting, and for staging smokes until the API accepts gzip (see [Operational note](#operational-note-no-compression)). |
 | `--poll-timeout` | `305s` | Maximum time to wait for each batch analysis to reach a terminal state. Must be positive. |
@@ -297,6 +322,10 @@ format:
   collections are `[]`, never `null`.
 - `sarif`: SARIF v2.1.0 log for code-scanning tools.
 
+Terminal and Markdown labels, table headers and posture messages are localized
+for `en` and `pt-BR`; the selected language is also sent to the API in the
+optional `lang` field of each analysis request.
+
 The `--fail-on` gate is applied after the report is written, so an `--out` file
 is available even when the command exits with code `2`.
 
@@ -316,16 +345,36 @@ analysis batches. The pipeline runs offline in three stages:
    and JS/TS through relative paths and `tsconfig.json` aliases. Only
    `tsconfig.json` at the workspace root is read; without it the default alias
    `@/*` maps to `./src/*`. No network access is involved.
-3. **Packing** (`internal/slicer/packer`): files are grouped so that an
-   entrypoint stays with the services and repositories it imports whenever the
-   budget allows. Manifests are attached only to batches whose languages match
-   their ecosystem (for example `go.mod` to Go, `package.json` to npm).
+3. **Packing** (`internal/slicer/packer`): first, cohesive groups are grown so
+   that an entrypoint stays with the services and repositories it imports
+   whenever the budget allows. Shared helpers (`ImportedBy >= 2`) are reused as
+   direct context across batches only when needed, and reused context is never
+   traversed again, so unrelated components are not bridged and the budget is
+   not wasted on duplicated files. A second **First-Fit Decreasing** bin-packing
+   pass then consolidates multiple small disconnected groups into the same
+   batch while the effective cost fits `--max-payload-chars`. Manifests are
+   attached only to batches whose languages match their ecosystem (for example
+   `go.mod` to Go, `package.json` to npm); each manifest appears at most once
+   per batch, and ancestor manifests closest to the included files are
+   prioritized while root manifests are retained. Batches are additionally
+   split to stay within the API guard ceilings of 200 files and 50 manifests.
 
-Each batch's size is the sum of file contents plus manifest contents, plus a
-fixed overhead of 128 characters per item to cover JSON keys and escaping. The
-budget is set by `--max-payload-chars`. A file that cannot fit in any batch on
-its own is not truncated; it is listed as skipped with reason
-`batch_budget_exceeded` and appears in the coverage line of the dry-run report.
+Each batch's size is measured as the serialized JSON payload: the root request
+envelope (run metadata and batch counters) plus each file and deduplicated
+manifest item marshaled exactly as submitted, including JSON escaping of `<`,
+`>`, `&`, quotes, backslashes and control characters, and the commas between
+array elements. The online scan passes the exact request metadata envelope size,
+so every batch stays within the budget enforced by the client after
+`json.Marshal`. Groups are ordered deterministically for the bin-packing pass,
+with ties broken by the lexicographically smallest path. For online scans the budget is resolved dynamically from
+`GET /v1/analysis/ingress-limits` (`maxDiffChars`, capped at 85% of
+`maxPayloadChars`, with `250000` as the fallback), and can be lowered with
+`--max-batch-chars` or `REDALERT_MAX_BATCH_CHARS`. Offline dry runs use the
+fallback or the explicit flag/env value. If a single file exceeds the budget it
+is truncated to fit and a warning with path and byte counts is logged; it is
+never silently discarded. A manifest that cannot fit is listed as skipped with
+reason `batch_budget_exceeded` and appears in the coverage line of the dry-run
+report.
 
 The dry-run report lists the batch count, the budget, and for each batch its
 file and manifest counts, character total and roles, followed by a coverage
@@ -355,8 +404,8 @@ Unreleased builds default to `dev`, `none` and `unknown`.
 | Code | Meaning |
 |------|---------|
 | `0` | Success. |
-| `1` | Error: invalid usage or flags, configuration or I/O failure, or runtime error. |
-| `2` | Findings meet or exceed the `--fail-on` severity. |
+| `1` | Error: invalid usage or flags, configuration or I/O failure, runtime error, or partial batch failure (when at least one batch completed, the report is still rendered before exiting). |
+| `2` | Findings meet or exceed the `--fail-on` severity. If some batches also failed, both conditions are reported on stderr. |
 
 ## Environment variables
 
@@ -367,6 +416,8 @@ then the configuration file, then the built-in default.
 |----------|---------|---------|
 | `REDALERT_API_KEY` | — | API key. Overrides the key stored by `auth login`. Never written to disk by the CLI. |
 | `REDALERT_API_URL` | `https://api.redalertbot.ai` | API base URL. HTTPS only, except `localhost` and `127.0.0.1`. |
+| `REDALERT_LANG` | `en` | Default report language for `scan` (`en` or `pt-BR`; `pt` is accepted as an alias). Overrides `lang` in `config.yaml`; `--lang` overrides it. |
+| `REDALERT_MAX_BATCH_CHARS` | dynamic API limit (`250000` fallback) | Explicit per-batch character budget for online scans; same as `--max-batch-chars`. Clamped to the API limit when available. |
 | `REDALERT_HOME` | `~/.redalert` | Alternative configuration directory. Useful for isolating tests and CI runners. |
 | `REDALERT_LLM_BASE_URL` | — | BYOK: base URL of your LLM endpoint. Same as `--llm-base-url`. |
 | `REDALERT_LLM_API_KEY` | — | BYOK: API key for your LLM endpoint. Same as `--llm-api-key`. Held in memory only. |
@@ -407,10 +458,13 @@ and `REDALERT_LLM_MODEL`. Flags take precedence over the environment.
 
 ## Excluding files with `.redalertignore`
 
-The scanner reads `.gitignore` and `.redalertignore` files from the workspace
-and skips matching paths. Use `.redalertignore` for paths that are tracked by
-git but should not be sent for analysis, such as generated code or vendored
-fixtures:
+The scanner reads `.gitignore` files from the workspace and its subdirectories,
+`<root>/.git/info/exclude` (resolving worktree/submodule gitdir pointers), the
+user-level Git excludes file (`core.excludesFile`, or
+`$XDG_CONFIG_HOME/git/ignore` / `~/.config/git/ignore`), and `.redalertignore`
+files, and skips matching paths. Use `.redalertignore` for paths that are
+tracked by git but should not be sent for analysis, such as generated code or
+vendored fixtures:
 
 ```text
 # .redalertignore
@@ -454,7 +508,8 @@ Red Alert Bot CLI is released under the [MIT License](LICENSE).
 
 ## Known limitations
 
-- **Ignore rules are partial.** The walker honours `.gitignore` and
+- **Ignore rules are partial.** The walker honours `.gitignore` files
+  (including `.git/info/exclude` and the user-level Git excludes file),
   `.redalertignore` files and a built-in sensitive-file blocklist, but it is not
   a full reimplementation of git's ignore semantics. Review the `--dry-run`
   inventory before relying on the scope of a scan, and add a `.redalertignore`

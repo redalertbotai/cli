@@ -3,6 +3,8 @@ package scanner
 import (
 	"context"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -202,9 +204,12 @@ func TestWalkSkipsGitDirectory(t *testing.T) {
 	for _, f := range got.Files {
 		files = append(files, f.Path)
 	}
-	wantFiles := []string{"main.go", "src/app.py", "vendor/x/lib.go"}
+	wantFiles := []string{"main.go", "src/app.py"}
 	if !reflect.DeepEqual(files, wantFiles) {
 		t.Errorf("Files = %v, want %v", files, wantFiles)
+	}
+	if r := skipMap(got.Skipped)["vendor"]; r != domain.SkipReasonIgnored {
+		t.Errorf("vendor skip reason = %q, want %q", r, domain.SkipReasonIgnored)
 	}
 }
 
@@ -309,5 +314,173 @@ func TestScanFixtureInvariants(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, again) {
 		t.Error("fixture scan is not deterministic")
+	}
+}
+
+// isolateIgnoreEnvironment points Git and XDG config lookups at empty temp
+// paths so host-level exclude files never affect a test.
+func isolateIgnoreEnvironment(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, "gitconfig"))
+}
+
+func TestScanHonorsGitInfoExclude(t *testing.T) {
+	isolateIgnoreEnvironment(t)
+	root := t.TempDir()
+	writeFile(t, root, ".git/info/exclude", ".kilo/test.ts\n")
+	writeFile(t, root, ".kilo/test.ts", "export const secret = 1\n")
+	writeFile(t, root, "main.go", "package main\n")
+
+	got, err := Scan(context.Background(), ScanOptions{Root: root, Scope: domain.ScopeFull})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "main.go" {
+		t.Errorf("Files = %+v, want only main.go", got.Files)
+	}
+	if r := skipMap(got.Skipped)[".kilo/test.ts"]; r != domain.SkipReasonIgnored {
+		t.Errorf(".kilo/test.ts skip reason = %q, want %q", r, domain.SkipReasonIgnored)
+	}
+}
+
+func TestScanHonorsWorktreeGitDirInfoExclude(t *testing.T) {
+	isolateIgnoreEnvironment(t)
+	root := filepath.Join(t.TempDir(), "worktree")
+	commonGitDir := filepath.Join(root, "gitmeta")
+	worktreeGitDir := filepath.Join(commonGitDir, "worktrees", "wt")
+	writeFile(t, commonGitDir, "info/exclude", ".kilo/ignored.ts\n")
+	writeFile(t, worktreeGitDir, "commondir", "../..\n")
+	writeFile(t, root, ".git", "gitdir: gitmeta/worktrees/wt\n")
+	writeFile(t, root, ".kilo/ignored.ts", "export const x = 1\n")
+	writeFile(t, root, "main.go", "package main\n")
+
+	got, err := Scan(context.Background(), ScanOptions{Root: root, Scope: domain.ScopeFull})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "main.go" {
+		t.Errorf("Files = %+v, want only main.go", got.Files)
+	}
+}
+
+func TestScanIgnoresNestedDependencyDirsByDefault(t *testing.T) {
+	isolateIgnoreEnvironment(t)
+	root := t.TempDir()
+	writeFile(t, root, ".kilo/node_modules/pkg/package.json", "{}\n")
+	writeFile(t, root, ".kilo/node_modules/pkg/index.d.ts", "export {};\n")
+	writeFile(t, root, ".venv/lib/python3.12/site.py", "x = 1\n")
+	writeFile(t, root, "service/vendor/lib/lib.go", "package lib\n")
+	writeFile(t, root, "service/__pycache__/mod.py", "x = 1\n")
+	writeFile(t, root, "main.go", "package main\n")
+
+	got, err := Scan(context.Background(), ScanOptions{Root: root, Scope: domain.ScopeFull})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "main.go" {
+		t.Errorf("Files = %+v, want only main.go", got.Files)
+	}
+	if len(got.Manifests) != 0 {
+		t.Errorf("Manifests = %+v, want none", got.Manifests)
+	}
+}
+
+func TestScanWithoutGitExcludeSources(t *testing.T) {
+	isolateIgnoreEnvironment(t)
+	root := t.TempDir()
+	writeFile(t, root, "main.go", "package main\n")
+
+	got, err := Scan(context.Background(), ScanOptions{Root: root, Scope: domain.ScopeFull})
+	if err != nil {
+		t.Fatalf("Scan without git exclude sources: %v", err)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "main.go" {
+		t.Errorf("Files = %+v, want only main.go", got.Files)
+	}
+}
+
+func TestScanHonorsGlobalGitExcludesFile(t *testing.T) {
+	isolateIgnoreEnvironment(t)
+	home := os.Getenv("HOME")
+	writeFile(t, home, "xdg/git/ignore", "*.generated.ts\n")
+	root := t.TempDir()
+	writeFile(t, root, "app.generated.ts", "export {}\n")
+	writeFile(t, root, "main.go", "package main\n")
+
+	got, err := Scan(context.Background(), ScanOptions{Root: root, Scope: domain.ScopeFull})
+	if err != nil {
+		t.Fatalf("Scan with XDG global ignore: %v", err)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "main.go" {
+		t.Errorf("Files = %+v, want only main.go", got.Files)
+	}
+}
+
+func TestScanHonorsCoreExcludesFileConfig(t *testing.T) {
+	isolateIgnoreEnvironment(t)
+	home := os.Getenv("HOME")
+	excludes := filepath.Join(home, "custom-ignore")
+	if err := os.WriteFile(excludes, []byte("*.custom.ts\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "gitconfig"), []byte("[core]\n\texcludesFile = "+excludes+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeFile(t, root, "app.custom.ts", "export {}\n")
+	writeFile(t, root, "main.go", "package main\n")
+
+	got, err := Scan(context.Background(), ScanOptions{Root: root, Scope: domain.ScopeFull})
+	if err != nil {
+		t.Fatalf("Scan with core.excludesFile: %v", err)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "main.go" {
+		t.Errorf("Files = %+v, want only main.go", got.Files)
+	}
+}
+
+func TestScanHonorsNestedGitignoreWithPrecedence(t *testing.T) {
+	isolateIgnoreEnvironment(t)
+	root := t.TempDir()
+	writeFile(t, root, ".gitignore", "*.go\n!keep.go\n")
+	writeFile(t, root, "sub/.gitignore", "keep.go\n")
+	writeFile(t, root, "keep.go", "package root\n")
+	writeFile(t, root, "sub/keep.go", "package sub\n")
+	writeFile(t, root, "sub/other.go", "package sub\n")
+
+	got, err := Scan(context.Background(), ScanOptions{Root: root, Scope: domain.ScopeFull})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "keep.go" {
+		t.Errorf("Files = %+v, want only keep.go", got.Files)
+	}
+}
+
+func TestWalkExcludesTestsAndFixturesByDefault(t *testing.T) {
+	fsys := fstest.MapFS{
+		"main.go":                        {Data: []byte("package main\n")},
+		"internal/app/auth_test.go":      {Data: []byte("package app\n")},
+		"web/src/app.test.ts":            {Data: []byte("export {}\n")},
+		"web/src/app.spec.tsx":           {Data: []byte("export {}\n")},
+		"web/src/__tests__/helper.ts":    {Data: []byte("export {}\n")},
+		"testdata/fixtures/example.go":   {Data: []byte("package fixtures\n")},
+		"scripts/e2e/fixtures/replay.py": {Data: []byte("print(1)\n")},
+		"service/fixtures/response.json": {Data: []byte("{}\n")},
+	}
+	got, err := Walk(context.Background(), fsys, 0)
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	var files []string
+	for _, f := range got.Files {
+		files = append(files, f.Path)
+	}
+	if !reflect.DeepEqual(files, []string{"main.go"}) {
+		t.Fatalf("Files = %v, want only main.go (tests and fixtures excluded)", files)
 	}
 }

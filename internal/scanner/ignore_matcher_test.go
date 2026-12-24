@@ -1,6 +1,9 @@
 package scanner
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestIgnoreMatcher(t *testing.T) {
 	tests := []struct {
@@ -77,25 +80,67 @@ func TestIgnoreMatcherMalformedPattern(t *testing.T) {
 	}
 }
 
+func TestIgnoreMatcherMalformedErrorDoesNotEchoLine(t *testing.T) {
+	const line = "SENSITIVE_LINE_CONTENT_[unclosed"
+	_, err := NewIgnoreMatcher(line)
+	if err == nil {
+		t.Fatal("expected error for malformed pattern")
+	}
+	if strings.Contains(err.Error(), "SENSITIVE_LINE_CONTENT") {
+		t.Fatalf("error must not echo ignore line content: %v", err)
+	}
+}
+
 func TestDefaultIgnoreRules(t *testing.T) {
 	m, err := NewIgnoreMatcher(DefaultIgnoreRules)
 	if err != nil {
 		t.Fatalf("DefaultIgnoreRules must parse: %v", err)
 	}
 	ignored := map[string]bool{
-		".git":                  true,
-		"web/node_modules/x.js": true,
-		"pkg/vendor/lib.go":     true,
-		"app/dist/bundle.js":    true,
-		"static/app.min.js":     true,
-		"src/__pycache__/m.pyc": true,
-		"src/main.go":           false,
-		"docs/build-notes.md":   false,
+		".git":                                true,
+		"web/node_modules/x.js":               true,
+		"pkg/vendor/lib.go":                   true,
+		"app/dist/bundle.js":                  true,
+		"static/app.min.js":                   true,
+		"src/__pycache__/m.pyc":               true,
+		".kilo/node_modules/pkg/package.json": true,
+		".kilo/node_modules/pkg/index.d.ts":   true,
+		".venv/lib/python3.12/site.py":        true,
+		"src/main.go":                         false,
+		"docs/build-notes.md":                 false,
 	}
 	for rel, want := range ignored {
 		isDir := rel == ".git"
 		if got := m.Match(rel, isDir); got != want {
 			t.Errorf("Match(%q) = %v, want %v", rel, got, want)
+		}
+	}
+}
+
+func TestIgnoreMatcherNestedBaseScope(t *testing.T) {
+	m, err := newIgnoreMatcher(
+		ignoreSource{name: "root", content: "*.log\n"},
+		ignoreSource{name: "sub/.gitignore", base: "sub", content: "/anchored.txt\n*.tmp\n!keep.tmp\n"},
+	)
+	if err != nil {
+		t.Fatalf("newIgnoreMatcher: %v", err)
+	}
+	tests := []struct {
+		rel     string
+		ignored bool
+	}{
+		{"app.log", true},
+		{"other/x.tmp", false},
+		{"anchored.txt", false},
+		{"sub/anchored.txt", true},
+		{"sub/deep/anchored.txt", false},
+		{"sub/x.tmp", true},
+		{"sub/deep/x.tmp", true},
+		{"sub/keep.tmp", false},
+	}
+	for _, tt := range tests {
+		if got := m.Match(tt.rel, false); got != tt.ignored {
+			t.Errorf("Match(%q) = %v, want %v", tt.rel, got, tt.ignored)
 		}
 	}
 }

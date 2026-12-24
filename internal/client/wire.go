@@ -16,6 +16,7 @@ type RequestMeta struct {
 	Branch          string // empty when the scan is not inside a git repository
 	CommitSHA       string // empty when the scan is not inside a git repository
 	DetectedStacks  []string
+	Lang            string             // report/response language; empty omits the field
 	LLM             config.LLMOverride // sent as llmOverride only when LLM.Set() is true
 	MaxPayloadChars int                // effectiveMaxChars; <= 0 selects defaultMaxPayloadChars
 }
@@ -29,6 +30,7 @@ type analysisRequestWire struct {
 	BatchIndex     int              `json:"batchIndex"`
 	TotalBatches   int              `json:"totalBatches"`
 	DetectedStacks []string         `json:"detectedStacks"`
+	Lang           string           `json:"lang,omitempty"`
 	Files          []fileWire       `json:"files"`
 	Manifests      []manifestWire   `json:"manifests"`
 	LLMOverride    *llmOverrideWire `json:"llmOverride,omitempty"`
@@ -88,6 +90,7 @@ func requestFrom(batch domain.AnalysisBatch, meta RequestMeta) analysisRequestWi
 		BatchIndex:     batch.Index,
 		TotalBatches:   batch.Total,
 		DetectedStacks: nonNilStrings(meta.DetectedStacks),
+		Lang:           meta.Lang,
 		Files:          make([]fileWire, 0, len(batch.Files)),
 		Manifests:      make([]manifestWire, 0, len(batch.Manifests)),
 	}
@@ -122,6 +125,28 @@ func nonNilStrings(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// envelopeCounterPlaceholder is a 10-digit batch counter that keeps the
+// measured request envelope an upper bound for any practical batch index and
+// total while fitting in a 32-bit int.
+const envelopeCounterPlaceholder = 1_000_000_000
+
+// RequestEnvelopeChars returns the serialized JSON length of the request
+// envelope and run metadata for a batch with empty files and manifests arrays.
+// Batch counters are reserved at their widest decimal width, so adding the
+// marshaled items and array separators to this value never underestimates the
+// payload size checked by encodePayload.
+func RequestEnvelopeChars(meta RequestMeta) int {
+	req := requestFrom(domain.AnalysisBatch{
+		Index: envelopeCounterPlaceholder,
+		Total: envelopeCounterPlaceholder,
+	}, meta)
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return 0
+	}
+	return len(raw)
 }
 
 // acceptedWire is the JSON body of an HTTP 202 response to POST /v1/cli/analyses.

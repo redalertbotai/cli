@@ -18,6 +18,31 @@ func TestRedactor(t *testing.T) {
 			want:  "Authorization: [REDACTED]",
 		},
 		{
+			name:  "authorization quoted value keeps closing quote",
+			input: `Authorization: "Bearer abc123"`,
+			want:  `Authorization: "[REDACTED]"`,
+		},
+		{
+			name:  "authorization backtick value keeps backticks",
+			input: "Authorization: `Bearer abc123`",
+			want:  "Authorization: `[REDACTED]`",
+		},
+		{
+			name:  "llm api key backtick value keeps backticks",
+			input: "llm-api-key=`my-llm-key`",
+			want:  "llm-api-key=`[REDACTED]`",
+		},
+		{
+			name:  "json apiKey value keeps quotes",
+			input: `{"apiKey":"sk-json-secret"}`,
+			want:  `{"apiKey":"[REDACTED]"}`,
+		},
+		{
+			name:  "api_key single quoted value keeps quote",
+			input: `api_key: 'secret-value'`,
+			want:  `api_key: '[REDACTED]'`,
+		},
+		{
 			name:  "authorization lower case",
 			input: "authorization=token xyz",
 			want:  "authorization=[REDACTED]",
@@ -77,6 +102,17 @@ func TestRedactorNilReceiverStillMasksPatterns(t *testing.T) {
 	if strings.Contains(got, "leak") {
 		t.Fatalf("secret leaked: %q", got)
 	}
+}
+
+func TestRedactorAddSecrets(t *testing.T) {
+	r := NewRedactor("first-secret")
+	r.AddSecrets("second-secret-123", "", "first-secret")
+
+	if got := r.Redact("first-secret and second-secret-123"); got != "[REDACTED] and [REDACTED]" {
+		t.Fatalf("Redact after AddSecrets = %q", got)
+	}
+	var nilRedactor *Redactor
+	nilRedactor.AddSecrets("ignored")
 }
 
 func TestRedactorDoesNotLeakKnownSecret(t *testing.T) {

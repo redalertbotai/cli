@@ -10,9 +10,9 @@ import (
 	"github.com/redalertbotai/cli/internal/domain"
 )
 
-// compressionMinBytes is the smallest serialized body that is gzip-compressed.
-// Smaller bodies are sent as plain JSON to avoid the gzip header overhead.
-const compressionMinBytes = 1024
+// MaxUncompressedPayloadBytes is the API ceiling for the uncompressed JSON
+// body of one POST /v1/cli/analyses request.
+const MaxUncompressedPayloadBytes = 2_000_000
 
 // contentEncodingGzip is the Content-Encoding value used for compressed bodies.
 const contentEncodingGzip = "gzip"
@@ -29,14 +29,18 @@ type encodedPayload struct {
 }
 
 // encodePayload serializes batch once and applies the local maxPayloadChars
-// check to the uncompressed JSON. An oversized payload returns
-// *domain.PayloadTooLargeError with Local set to true, before any network call.
-// When compression is enabled and the JSON is at least compressionMinBytes long,
-// the body is gzip-compressed at the default level.
+// check (never above the API's 2,000,000-byte uncompressed ceiling) to the
+// uncompressed JSON. An oversized payload returns *domain.PayloadTooLargeError
+// with Local set to true, before any network call. Unless compression is
+// disabled, the body is always gzip-compressed at the default level and sent
+// with Content-Encoding: gzip.
 func (c *Client) encodePayload(batch domain.AnalysisBatch, meta RequestMeta) (encodedPayload, error) {
 	maxChars := meta.MaxPayloadChars
 	if maxChars <= 0 {
 		maxChars = defaultMaxPayloadChars
+	}
+	if maxChars > MaxUncompressedPayloadBytes {
+		maxChars = MaxUncompressedPayloadBytes
 	}
 
 	raw, err := json.Marshal(requestFrom(batch, meta))
@@ -48,7 +52,7 @@ func (c *Client) encodePayload(batch domain.AnalysisBatch, meta RequestMeta) (en
 	}
 
 	p := encodedPayload{body: raw, rawChars: len(raw)}
-	if c.opts.DisableCompression || len(raw) < compressionMinBytes {
+	if c.opts.DisableCompression {
 		return p, nil
 	}
 

@@ -100,6 +100,11 @@ func classifyStatus(resp *http.Response, op string, now time.Time) error {
 			err:        fmt.Errorf("%s: HTTP 429 rate limited%s", op, code),
 			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), now),
 		}
+	case http.StatusServiceUnavailable:
+		return &retryableError{
+			err:        fmt.Errorf("%s: HTTP 503 unavailable%s", op, code),
+			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), now),
+		}
 	}
 
 	if resp.StatusCode >= 500 && resp.StatusCode <= 599 {

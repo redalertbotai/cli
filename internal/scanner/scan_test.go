@@ -190,3 +190,23 @@ func TestScanDiffSkipsDeletedFiles(t *testing.T) {
 		t.Errorf("deleted file should not be scanned: %v", res.Files)
 	}
 }
+
+func TestDetectStacksIgnoresTestdataFixtures(t *testing.T) {
+	files := []domain.SourceFile{
+		{Path: "cmd/main.go", Language: "go"},
+		{Path: "testdata/fixtures/package.json", Language: "javascript"},
+		{Path: "nested/testdata/fixtures/app.py", Language: "python"},
+	}
+	manifests := []domain.ManifestFile{
+		{Path: "go.mod", Ecosystem: EcosystemGo},
+		{Path: "testdata/fixtures/package.json", Ecosystem: EcosystemNPM, Content: []byte(`{"dependencies":{"express":"1","next":"1"}}`)},
+		{Path: "nested/testdata/fixtures/requirements.txt", Ecosystem: EcosystemPyPI, Content: []byte("django\n")},
+	}
+
+	got := DetectStacks(files, manifests)
+
+	want := []domain.Stack{stackGo}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("DetectStacks = %v, want %v (testdata fixtures must be ignored)", got, want)
+	}
+}

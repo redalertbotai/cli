@@ -77,6 +77,9 @@ type jsonFinding struct {
 type jsonCoverage struct {
 	FilesScanned     int           `json:"filesScanned"`
 	ManifestsScanned int           `json:"manifestsScanned"`
+	BatchesTotal     int           `json:"batchesTotal"`
+	BatchesCompleted int           `json:"batchesCompleted"`
+	BatchesFailed    int           `json:"batchesFailed"`
 	BatchesExecuted  int           `json:"batchesExecuted"`
 	Skipped          []jsonSkipped `json:"skipped"`
 }
@@ -96,7 +99,7 @@ type jsonError struct {
 // Render writes the report as two-space indented JSON followed by a newline.
 // Output is deterministic for a given input and GeneratedAt.
 func (j jsonRenderer) Render(w io.Writer, r domain.ConsolidatedReport) error {
-	doc := buildJSONReport(redactReport(r), j.opts)
+	doc := buildJSONReport(redactReport(r, j.opts.Redactor), j.opts)
 
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")

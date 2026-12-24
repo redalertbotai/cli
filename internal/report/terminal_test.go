@@ -58,7 +58,7 @@ Code & Architecture Findings: 4
 Scan Coverage
   Files scanned:     12
   Manifests scanned: 1
-  Batches:           2/3 completed, 1 failed
+  Batches:           2/3 completed (1 failed: TIMEOUT)
   Skipped files:     1
     oversized:
       - big/model.bin
@@ -139,6 +139,94 @@ func TestTerminalRedactsFreeText(t *testing.T) {
 	}
 	if !strings.Contains(out, "[REDACTED]") {
 		t.Fatalf("terminal output has no redaction marker")
+	}
+}
+
+func TestTerminalPortugueseBrazilLocalization(t *testing.T) {
+	opts := fixedOptions()
+	opts.Lang = "pt-BR"
+	out := renderTerminal(t, opts, fixtureReport(t))
+
+	for _, want := range []string{
+		"Red Alert Bot — Auditoria de Segurança (v1.2.3)",
+		"Alvo:",
+		"Ramo:",
+		"Duração:",
+		"Resumo de Severidade",
+		"Maior severidade: CRITICAL",
+		"Vulnerabilidades de Dependências (SCA): 1",
+		"Achados de Código e Arquitetura: 4",
+		"Local:",
+		"Ocorrências:",
+		"Análise:",
+		"Remediação:",
+		"Cobertura da Análise",
+		"Arquivos analisados:",
+		"Manifestos analisados:",
+		"Lotes:",
+		"2/3 concluídos (1 com falha: TIMEOUT)",
+		"Falhas de lotes:",
+		"- lote 2 [TIMEOUT]: poll deadline exceeded",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("pt-BR terminal output missing %q:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"Severity Summary", "Scan Coverage", "completed", "Batch failures"} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("pt-BR terminal output still contains English %q:\n%s", forbidden, out)
+		}
+	}
+	for _, secret := range []string{"abcdef123456", "supersecret"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("pt-BR terminal output leaked secret %q", secret)
+		}
+	}
+	if !strings.Contains(out, "[REDACTED]") {
+		t.Fatal("pt-BR terminal output has no redaction marker")
+	}
+}
+
+func TestTerminalStripsANSIControlSequences(t *testing.T) {
+	raw := domain.RawAnalysisResult{
+		Findings: []domain.Finding{{
+			Fingerprint:    "fp-ansi",
+			Severity:       domain.SeverityHigh,
+			File:           "src/evil\x1b]52;c;payload\x07.go",
+			StartLine:      1,
+			Title:          "title\x1b[31mred\x7f",
+			Description:    "desc\x1b]0;osc\x07",
+			Recommendation: "fix\x1b[0m",
+		}},
+		Errors: []domain.BatchFailure{{BatchIndex: 1, Code: "BAD\x1b[31m", Message: "msg\x07"}},
+		Coverage: domain.Coverage{
+			TotalBatches:     1,
+			CompletedBatches: 0,
+			FailedBatches:    1,
+			Skipped:          []domain.SkippedFile{{Path: "skip\x1bpath", Reason: "binary\x7f"}},
+		},
+	}
+	report := domain.Consolidate(raw, domain.ReportMetadata{Scope: "full\x1b"})
+	out := renderTerminal(t, fixedOptions(), report)
+
+	for _, bad := range []string{"\x1b", "\x07", "\x7f"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("terminal output still contains control character %q:\n%q", bad, out)
+		}
+	}
+	for _, want := range []string{"title[31mred", "src/evil]52;c;payload.go", "desc]0;osc", "BAD[31m", "skippath"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("sanitized terminal output missing visible text %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestTerminalAcceptsPtAlias(t *testing.T) {
+	opts := fixedOptions()
+	opts.Lang = "pt"
+	out := renderTerminal(t, opts, fixtureReport(t))
+	if !strings.Contains(out, "Resumo de Severidade") {
+		t.Fatalf("pt alias did not select the pt-BR catalog:\n%s", out)
 	}
 }
 

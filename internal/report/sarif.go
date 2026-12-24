@@ -99,7 +99,7 @@ type sarifRegion struct {
 
 // Render writes the report as an indented SARIF v2.1.0 document followed by a newline.
 func (s sarifRenderer) Render(w io.Writer, r domain.ConsolidatedReport) error {
-	doc := buildSARIFLog(redactReport(r), s.opts)
+	doc := buildSARIFLog(redactReport(r, s.opts.Redactor), s.opts)
 
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")

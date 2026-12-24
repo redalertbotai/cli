@@ -94,6 +94,9 @@ func TestJSONContractShape(t *testing.T) {
 		Coverage struct {
 			FilesScanned     int `json:"filesScanned"`
 			ManifestsScanned int `json:"manifestsScanned"`
+			BatchesTotal     int `json:"batchesTotal"`
+			BatchesCompleted int `json:"batchesCompleted"`
+			BatchesFailed    int `json:"batchesFailed"`
 			BatchesExecuted  int `json:"batchesExecuted"`
 			Skipped          []struct {
 				Path   string `json:"path"`
@@ -135,7 +138,9 @@ func TestJSONContractShape(t *testing.T) {
 	if len(doc.Findings) != 4 {
 		t.Errorf("findings = %d, want 4 after dedup", len(doc.Findings))
 	}
-	if doc.Coverage.FilesScanned != 12 || doc.Coverage.ManifestsScanned != 1 || doc.Coverage.BatchesExecuted != 2 {
+	if doc.Coverage.FilesScanned != 12 || doc.Coverage.ManifestsScanned != 1 ||
+		doc.Coverage.BatchesTotal != 3 || doc.Coverage.BatchesCompleted != 2 ||
+		doc.Coverage.BatchesFailed != 1 || doc.Coverage.BatchesExecuted != 2 {
 		t.Errorf("coverage mismatch: %+v", doc.Coverage)
 	}
 	if len(doc.Coverage.Skipped) != 1 || doc.Coverage.Skipped[0].Reason != "oversized" {

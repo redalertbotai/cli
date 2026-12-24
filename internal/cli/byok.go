@@ -20,7 +20,11 @@ const partialOverrideMarker = "incomplete LLM override"
 // BYOK all-or-none gate: a partial override fails here, before any scan action.
 // Values are used in memory only and are never written to disk.
 func resolveScanConfig(f scanFlags, getenv config.EnvFunc) (config.Resolved, error) {
-	resolved, err := config.Resolve(config.Flags{APIURL: f.apiURL, LLM: f.llm}, getenv)
+	flags := config.Flags{APIURL: f.apiURL, LLM: f.llm}
+	if f.langSet {
+		flags.Lang = f.lang
+	}
+	resolved, err := config.Resolve(flags, getenv)
 	if err != nil {
 		if strings.HasPrefix(err.Error(), partialOverrideMarker) {
 			return config.Resolved{}, errors.New(canonicalPartialOverride)

@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"strconv"
+	"strings"
 )
 
 // Sentinel errors returned by the API client. Typed errors below wrap their
@@ -63,3 +64,37 @@ func (e *BatchFailedError) Error() string {
 
 // Unwrap returns ErrBatchFailed so errors.Is matches the sentinel.
 func (e *BatchFailedError) Unwrap() error { return ErrBatchFailed }
+
+// BatchRunError aggregates one or more failed batches from a run that may have
+// completed other batches successfully. Failures are ordered by BatchIndex and
+// Causes preserves the individual errors for errors.Is/errors.As.
+type BatchRunError struct {
+	Failures []BatchFailure
+	Causes   []error
+}
+
+// NewBatchRunError builds a BatchRunError preserving the individual causes.
+func NewBatchRunError(failures []BatchFailure, causes []error) *BatchRunError {
+	return &BatchRunError{Failures: failures, Causes: causes}
+}
+
+// Error renders one "batch N: message" clause per failure. For a single
+// failure the shape matches the pre-partial-run error message.
+func (e *BatchRunError) Error() string {
+	if len(e.Failures) == 0 {
+		return "batch analysis failed"
+	}
+	parts := make([]string, 0, len(e.Failures))
+	for _, f := range e.Failures {
+		msg := f.Message
+		if msg == "" {
+			msg = "batch analysis failed"
+		}
+		parts = append(parts, "batch "+strconv.Itoa(f.BatchIndex)+": "+msg)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// Unwrap returns the individual batch causes so errors.Is and errors.As keep
+// matching sentinels such as ErrBatchFailed or ErrPollTimeout.
+func (e *BatchRunError) Unwrap() []error { return e.Causes }
