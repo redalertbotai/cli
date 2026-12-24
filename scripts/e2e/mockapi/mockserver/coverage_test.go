@@ -181,3 +181,31 @@ func TestResetRestoresSeededAnalyses(t *testing.T) {
 		t.Fatalf("seeded analysis after reset = %d, want 200", resp.StatusCode)
 	}
 }
+
+func TestNewSeededServesBothCompletedAnalyses(t *testing.T) {
+	srv, err := NewSeeded()
+	if err != nil {
+		t.Fatalf("NewSeeded: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	maven := string(completeAnalysis(t, ts, "/v1/cli/analyses/"+SeededAnalysisUUID))
+	if !strings.Contains(maven, `"status":"COMPLETED"`) {
+		t.Fatalf("seeded maven analysis is not COMPLETED: %s", maven)
+	}
+	if !strings.Contains(maven, `"ecosystem":"maven"`) {
+		t.Fatalf("seeded maven analysis lacks maven ecosystem: %s", maven)
+	}
+
+	goRaw := string(completeAnalysis(t, ts, "/v1/cli/analyses/"+SeededGoUncoveredUUID))
+	if !strings.Contains(goRaw, `"status":"COMPLETED"`) {
+		t.Fatalf("seeded go analysis is not COMPLETED: %s", goRaw)
+	}
+	if strings.Contains(goRaw, `"packageName"`) {
+		t.Fatalf("seeded go analysis must have no dependencies: %s", goRaw)
+	}
+	if !strings.Contains(goRaw, `"uncoveredEcosystems":["go"]`) {
+		t.Fatalf("seeded go analysis must report go as uncovered: %s", goRaw)
+	}
+}

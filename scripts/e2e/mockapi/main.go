@@ -40,7 +40,10 @@ func run(args []string) error {
 		return fmt.Errorf("unknown arguments")
 	}
 
-	srv := mockserver.New()
+	srv, err := mockserver.NewSeeded()
+	if err != nil {
+		return err
+	}
 	if err := armFromEnv(srv, os.Getenv); err != nil {
 		return err
 	}

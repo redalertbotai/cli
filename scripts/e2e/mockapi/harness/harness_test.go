@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"e2emockapi/mockserver"
 )
 
 // testToken is a synthetic credential; it must never appear in /_mock/requests.
@@ -45,7 +47,7 @@ func authorizedGet(t *testing.T, ts *httptest.Server, path string) (int, []byte)
 func TestSeededAnalysisIsCompletedWithFindingsAndSCA(t *testing.T) {
 	ts := newTestServer(t)
 
-	status, body := authorizedGet(t, ts, "/v1/cli/analyses/"+seededAnalysisUUID)
+	status, body := authorizedGet(t, ts, "/v1/cli/analyses/"+mockserver.SeededAnalysisUUID)
 	if status != http.StatusOK {
 		t.Fatalf("status code = %d, want 200", status)
 	}
