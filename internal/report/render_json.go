@@ -21,7 +21,8 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 			FixedVersion:     d.FixedVersion,
 			CveID:            d.CveID,
 			Severity:         d.Severity.String(),
-			Summary:          d.Summary,
+			Summary:          d.Description,
+			Ecosystem:        d.Ecosystem,
 		})
 	}
 
@@ -47,6 +48,11 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 		skipped = append(skipped, jsonSkipped{Path: s.Path, Reason: s.Reason})
 	}
 
+	notEvaluated := make([]jsonSkipped, 0, len(r.Coverage.NotEvaluated))
+	for _, s := range r.Coverage.NotEvaluated {
+		notEvaluated = append(notEvaluated, jsonSkipped{Path: s.Path, Reason: s.Reason})
+	}
+
 	errs := make([]jsonError, 0, len(r.Errors))
 	for _, e := range r.Errors {
 		errs = append(errs, jsonError{
@@ -58,8 +64,9 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 	}
 
 	return jsonReport{
-		SchemaVersion: jsonSchemaVersion,
-		GeneratedAt:   opts.GeneratedAt.UTC().Format(time.RFC3339),
+		SchemaVersion:    jsonSchemaVersion,
+		AnalysisCoverage: buildJSONAnalysisCoverage(r.AnalysisCoverage),
+		GeneratedAt:      opts.GeneratedAt.UTC().Format(time.RFC3339),
 		Metadata: jsonMetadata{
 			Scope:      r.Metadata.Scope,
 			Branch:     r.Metadata.Branch,
@@ -85,7 +92,54 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 			BatchesFailed:    r.Coverage.FailedBatches,
 			BatchesExecuted:  r.Coverage.CompletedBatches,
 			Skipped:          skipped,
+			NotEvaluated:     notEvaluated,
 		},
 		Errors: errs,
 	}
+}
+
+// buildJSONAnalysisCoverage maps the engine coverage block onto its JSON
+// contract. It returns nil when coverage is absent so the key is omitted, and
+// every list it emits is non-nil.
+func buildJSONAnalysisCoverage(c *domain.AnalysisCoverage) *jsonAnalysisCoverage {
+	if c == nil {
+		return nil
+	}
+	return &jsonAnalysisCoverage{
+		Knowledge: jsonKnowledgeCoverage{
+			Enabled:           c.Knowledge.Enabled,
+			Degraded:          c.Knowledge.Degraded,
+			Queries:           c.Knowledge.Queries,
+			Chunks:            c.Knowledge.Chunks,
+			SurfaceCategories: nonNilStrings(c.Knowledge.SurfaceCategories),
+			Checklists: jsonChecklistCoverage{
+				Contexts:   c.Knowledge.Checklists.Contexts,
+				StackItems: c.Knowledge.Checklists.StackItems,
+				StackIDs:   nonNilStrings(c.Knowledge.Checklists.StackIDs),
+			},
+		},
+		Sca: jsonScaCoverage{
+			Status:                c.Sca.Status,
+			Manifests:             c.Sca.Manifests,
+			DependenciesExtracted: c.Sca.DependenciesExtracted,
+			DependenciesQueried:   c.Sca.DependenciesQueried,
+			AdvisoryDBIngestedAt:  c.Sca.AdvisoryDBIngestedAt,
+			CoveredEcosystems:     nonNilStrings(c.Sca.CoveredEcosystems),
+			ObservedEcosystems:    nonNilStrings(c.Sca.ObservedEcosystems),
+			UncoveredEcosystems:   nonNilStrings(c.Sca.UncoveredEcosystems),
+		},
+		Diagnostics: jsonDiagnostics{
+			CandidatesParsed:   c.Diagnostics.CandidatesParsed,
+			CandidatesDropped:  c.Diagnostics.CandidatesDropped,
+			LineRangesAdjusted: c.Diagnostics.LineRangesAdjusted,
+		},
+	}
+}
+
+// nonNilStrings returns in unchanged, or an empty non-nil slice when in is nil.
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }

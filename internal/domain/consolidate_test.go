@@ -25,8 +25,8 @@ func TestConsolidateDeduplicatesByFingerprint(t *testing.T) {
 	raw := RawAnalysisResult{
 		Findings: []Finding{short, full},
 		Dependencies: []DependencyVulnerability{
-			{Manifest: "go.mod", PackageName: "x", InstalledVersion: "1.0.0", CveID: "CVE-1", Severity: SeverityHigh, Summary: "a"},
-			{Manifest: "go.mod", PackageName: "x", InstalledVersion: "1.0.0", CveID: "CVE-1", Severity: SeverityHigh, Summary: "a much longer summary", FixedVersion: "1.0.1"},
+			{Manifest: "go.mod", PackageName: "x", InstalledVersion: "1.0.0", CveID: "CVE-1", Severity: SeverityHigh, Description: "a"},
+			{Manifest: "go.mod", PackageName: "x", InstalledVersion: "1.0.0", CveID: "CVE-1", Severity: SeverityHigh, Description: "a much longer advisory text", FixedVersion: "1.0.1", Ecosystem: "go"},
 		},
 	}
 
@@ -215,5 +215,56 @@ func TestDecimal(t *testing.T) {
 		if got := decimal(n); got != want {
 			t.Errorf("decimal(%d) = %q, want %q", n, got, want)
 		}
+	}
+}
+
+func TestConsolidatePreservesAnalysisCoverageWithoutMutatingInput(t *testing.T) {
+	cov := &AnalysisCoverage{
+		Knowledge: KnowledgeCoverage{Enabled: true, Queries: 1},
+		Sca:       ScaCoverage{Status: ScaStatusOK, UncoveredEcosystems: []string{"go"}},
+	}
+	raw := RawAnalysisResult{AnalysisCoverage: cov}
+	before := *cov
+
+	rep := Consolidate(raw, ReportMetadata{})
+	if rep.AnalysisCoverage != cov {
+		t.Fatal("ConsolidatedReport.AnalysisCoverage must carry the raw coverage")
+	}
+	if !reflect.DeepEqual(*cov, before) {
+		t.Fatalf("input coverage mutated: %+v", *cov)
+	}
+}
+
+func TestConsolidateNilAnalysisCoverageStaysNil(t *testing.T) {
+	rep := Consolidate(RawAnalysisResult{}, ReportMetadata{})
+	if rep.AnalysisCoverage != nil {
+		t.Fatalf("AnalysisCoverage = %+v, want nil", rep.AnalysisCoverage)
+	}
+}
+
+func TestConsolidateSortsNotEvaluatedWithoutMutatingInput(t *testing.T) {
+	in := []SkippedFile{
+		{Path: "scripts/install.sh", Reason: SkipReasonNotEvaluated},
+		{Path: "Dockerfile", Reason: SkipReasonNotEvaluated},
+		{Path: ".github/workflows/ci.yml", Reason: SkipReasonNotEvaluated},
+	}
+	raw := RawAnalysisResult{Coverage: Coverage{NotEvaluated: in}}
+	rep := Consolidate(raw, ReportMetadata{})
+
+	wantOrder := []string{".github/workflows/ci.yml", "Dockerfile", "scripts/install.sh"}
+	for i, f := range rep.Coverage.NotEvaluated {
+		if f.Path != wantOrder[i] {
+			t.Fatalf("NotEvaluated[%d] = %q, want %q", i, f.Path, wantOrder[i])
+		}
+	}
+	if in[0].Path != "scripts/install.sh" {
+		t.Fatal("input NotEvaluated was reordered in place")
+	}
+}
+
+func TestConsolidateNotEvaluatedNilWhenEmpty(t *testing.T) {
+	rep := Consolidate(RawAnalysisResult{}, ReportMetadata{})
+	if rep.Coverage.NotEvaluated != nil {
+		t.Fatalf("NotEvaluated = %v, want nil", rep.Coverage.NotEvaluated)
 	}
 }

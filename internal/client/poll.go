@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,70 +42,98 @@ const (
 //     domain.ErrLLMOverrideRejected.
 //   - Exceeding the deadline returns domain.ErrPollTimeout.
 //
-// Each status fetch is wrapped in doWithRetry, so transient 429, 5xx and
-// transport errors are retried within the same deadline. Cancelling ctx stops
-// the wait at once and returns the context error. BatchIndex is left zero; the
-// caller sets it.
+// The deadline is per phase: the queue phase starts at call time, and the
+// processing phase gets one fresh PollTimeout budget on the first PROCESSING
+// response. Each sleep is truncated to the remaining phase budget, and a fetch
+// is never started once the phase deadline has been reached. Each status fetch
+// is wrapped in doWithRetryUntil, so 5xx/transport retry waits are also bounded
+// by the phase deadline; a 429 on the status fetch is terminal (RATE_LIMITED) as
+// documented in the tech spec. Cancelling ctx stops the wait at once and returns
+// the context error. BatchIndex is left zero; the caller sets it.
 func (c *Client) Poll(ctx context.Context, ack domain.SubmissionAck) (domain.BatchResult, error) {
 	uuid := ack.AnalysisUUID
 	if !analysisUUIDPattern.MatchString(uuid) {
 		return domain.BatchResult{}, fmt.Errorf("poll analysis: invalid analysis identifier")
 	}
 
+	// The queue phase is bounded from the start of the poll. The processing
+	// phase gets its own budget, set once on the first PROCESSING response.
+	phase := pollPhaseQueue
 	deadline := c.opts.Clock.Now().Add(c.opts.PollTimeout)
 	wait := pollInitialWait(ack.PollAfter)
 	for step := 0; ; step++ {
 		if err := ctx.Err(); err != nil {
 			return domain.BatchResult{}, fmt.Errorf("poll analysis %s: %w", uuid, err)
 		}
-		if c.opts.Clock.Now().After(deadline) {
-			return domain.BatchResult{}, fmt.Errorf("analysis %s: %w", uuid, domain.ErrPollTimeout)
+		now := c.opts.Clock.Now()
+		if !now.Before(deadline) {
+			return domain.BatchResult{}, fmt.Errorf("analysis %s (%s phase): %w", uuid, phase, domain.ErrPollTimeout)
 		}
-		if err := c.opts.Sleeper.Sleep(ctx, wait); err != nil {
+		sleep := wait
+		if remaining := deadline.Sub(now); sleep > remaining {
+			sleep = remaining
+		}
+		if err := c.opts.Sleeper.Sleep(ctx, sleep); err != nil {
 			return domain.BatchResult{}, fmt.Errorf("poll analysis %s: wait aborted: %w", uuid, err)
 		}
+		// A sleep truncated to the remaining budget can end exactly at the
+		// deadline; never issue a fetch past it.
+		if !c.opts.Clock.Now().Before(deadline) {
+			return domain.BatchResult{}, fmt.Errorf("analysis %s (%s phase): %w", uuid, phase, domain.ErrPollTimeout)
+		}
 
-		result, done, err := c.fetchAnalysis(ctx, uuid)
+		result, status, err := c.fetchAnalysis(ctx, uuid, deadline)
 		if err != nil {
+			if errors.Is(err, domain.ErrPollTimeout) {
+				return domain.BatchResult{}, fmt.Errorf("analysis %s (%s phase): %w", uuid, phase, domain.ErrPollTimeout)
+			}
 			return domain.BatchResult{}, err
 		}
-		if done {
+		if status == statusCompleted {
 			return result, nil
+		}
+		if status == statusProcessing && phase == pollPhaseQueue {
+			phase = pollPhaseProcessing
+			deadline = c.opts.Clock.Now().Add(c.opts.PollTimeout)
 		}
 		wait = pollScheduleAt(step)
 	}
 }
 
-// fetchAnalysis performs one status fetch with retries. It reports done=true
-// with the result when the analysis is COMPLETED, and done=false while it is
-// still QUEUED or PROCESSING.
-func (c *Client) fetchAnalysis(ctx context.Context, uuid string) (domain.BatchResult, bool, error) {
+// Poll phases used for deadlines and error messages.
+const (
+	pollPhaseQueue      = "queue"
+	pollPhaseProcessing = "processing"
+)
+
+// fetchAnalysis performs one status fetch with retries bounded by the phase
+// deadline. It returns the result and status COMPLETED when the analysis is
+// done; otherwise it returns the non-terminal status (QUEUED, PROCESSING or
+// unknown) so the caller can advance its poll phase.
+func (c *Client) fetchAnalysis(ctx context.Context, uuid string, deadline time.Time) (domain.BatchResult, string, error) {
 	var wire analysisWire
-	err := c.doWithRetry(ctx, func() error {
+	err := c.doWithRetryUntil(ctx, deadline, func() error {
 		return c.getAnalysis(ctx, uuid, &wire)
 	})
 	if err != nil {
-		return domain.BatchResult{}, false, fmt.Errorf("poll analysis %s: %w", uuid, err)
+		return domain.BatchResult{}, "", fmt.Errorf("poll analysis %s: %w", uuid, err)
 	}
 
 	if err := analysisStatusError(wire); err != nil {
-		return domain.BatchResult{}, false, err
+		return domain.BatchResult{}, "", err
 	}
-	switch wire.Status {
-	case statusCompleted:
+	if wire.Status == statusCompleted {
 		return domain.BatchResult{
-			AnalysisUUID: uuid,
-			Status:       wire.Status,
-			Duration:     time.Duration(wire.DurationMs) * time.Millisecond,
-			Findings:     findingsFromWire(wire.Items),
-			Dependencies: dependenciesFromWire(wire.Dependencies),
-		}, true, nil
-	case statusQueued, statusProcessing:
-		return domain.BatchResult{}, false, nil
-	default:
-		// Unknown non-terminal states keep polling until the deadline.
-		return domain.BatchResult{}, false, nil
+			AnalysisUUID:     uuid,
+			Status:           wire.Status,
+			Duration:         time.Duration(wire.DurationMs) * time.Millisecond,
+			Findings:         findingsFromWire(wire.Items),
+			Dependencies:     dependenciesFromWire(wire.Dependencies),
+			AnalysisCoverage: coverageFromWire(wire.AnalysisCoverage),
+		}, statusCompleted, nil
 	}
+	// Non-terminal states (QUEUED, PROCESSING or unknown) keep polling.
+	return domain.BatchResult{}, wire.Status, nil
 }
 
 // getAnalysis issues one GET /v1/cli/analyses/{uuid} and decodes a 200 body

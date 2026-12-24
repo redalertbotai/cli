@@ -23,14 +23,15 @@ func newJSONRenderer(opts RenderOptions) Renderer {
 // jsonReport is the wire contract of `--format json`. Every slice is
 // initialized to a non-nil empty slice so it serializes as [] and never null.
 type jsonReport struct {
-	SchemaVersion string           `json:"schemaVersion"`
-	GeneratedAt   string           `json:"generatedAt"`
-	Metadata      jsonMetadata     `json:"metadata"`
-	Summary       jsonSummary      `json:"summary"`
-	Dependencies  []jsonDependency `json:"dependencies"`
-	Findings      []jsonFinding    `json:"findings"`
-	Coverage      jsonCoverage     `json:"coverage"`
-	Errors        []jsonError      `json:"errors"`
+	SchemaVersion    string                `json:"schemaVersion"`
+	GeneratedAt      string                `json:"generatedAt"`
+	Metadata         jsonMetadata          `json:"metadata"`
+	Summary          jsonSummary           `json:"summary"`
+	Dependencies     []jsonDependency      `json:"dependencies"`
+	Findings         []jsonFinding         `json:"findings"`
+	Coverage         jsonCoverage          `json:"coverage"`
+	AnalysisCoverage *jsonAnalysisCoverage `json:"analysisCoverage,omitempty"`
+	Errors           []jsonError           `json:"errors"`
 }
 
 type jsonMetadata struct {
@@ -57,7 +58,9 @@ type jsonDependency struct {
 	FixedVersion     string `json:"fixedVersion"`
 	CveID            string `json:"cveId"`
 	Severity         string `json:"severity"`
-	Summary          string `json:"summary"`
+	// Summary is kept for compatibility and is populated from the engine description.
+	Summary   string `json:"summary"`
+	Ecosystem string `json:"ecosystem"`
 }
 
 type jsonFinding struct {
@@ -82,6 +85,48 @@ type jsonCoverage struct {
 	BatchesFailed    int           `json:"batchesFailed"`
 	BatchesExecuted  int           `json:"batchesExecuted"`
 	Skipped          []jsonSkipped `json:"skipped"`
+	// NotEvaluated is always present and never null (empty array when none).
+	NotEvaluated []jsonSkipped `json:"notEvaluated"`
+}
+
+// jsonAnalysisCoverage mirrors the engine's analysisCoverage block (camelCase).
+// It is emitted only when the engine reported coverage for the scan.
+type jsonAnalysisCoverage struct {
+	Knowledge   jsonKnowledgeCoverage `json:"knowledge"`
+	Sca         jsonScaCoverage       `json:"sca"`
+	Diagnostics jsonDiagnostics       `json:"diagnostics"`
+}
+
+type jsonKnowledgeCoverage struct {
+	Enabled           bool                  `json:"enabled"`
+	Degraded          bool                  `json:"degraded"`
+	Queries           int                   `json:"queries"`
+	Chunks            int                   `json:"chunks"`
+	SurfaceCategories []string              `json:"surfaceCategories"`
+	Checklists        jsonChecklistCoverage `json:"checklists"`
+}
+
+type jsonChecklistCoverage struct {
+	Contexts   int      `json:"contexts"`
+	StackItems int      `json:"stackItems"`
+	StackIDs   []string `json:"stackIds"`
+}
+
+type jsonScaCoverage struct {
+	Status                string   `json:"status"`
+	Manifests             int      `json:"manifests"`
+	DependenciesExtracted int      `json:"dependenciesExtracted"`
+	DependenciesQueried   int      `json:"dependenciesQueried"`
+	AdvisoryDBIngestedAt  string   `json:"advisoryDbIngestedAt"`
+	CoveredEcosystems     []string `json:"coveredEcosystems"`
+	ObservedEcosystems    []string `json:"observedEcosystems"`
+	UncoveredEcosystems   []string `json:"uncoveredEcosystems"`
+}
+
+type jsonDiagnostics struct {
+	CandidatesParsed   int `json:"candidatesParsed"`
+	CandidatesDropped  int `json:"candidatesDropped"`
+	LineRangesAdjusted int `json:"lineRangesAdjusted"`
 }
 
 type jsonSkipped struct {

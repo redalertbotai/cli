@@ -75,7 +75,7 @@ func fixtureReport(t *testing.T) domain.ConsolidatedReport {
 				FixedVersion:     "2.9.10.8",
 				CveID:            "CVE-2019-12384",
 				Severity:         domain.SeverityHigh,
-				Summary:          "Deserialization gadget chain.",
+				Description:      "Deserialization gadget chain.",
 			},
 			{
 				Manifest:         "pom.xml",

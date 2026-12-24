@@ -1,0 +1,63 @@
+{
+  "analysisUuid": "00000000-0000-4000-8000-000000000001",
+  "status": "COMPLETED",
+  "errorCode": null,
+  "resultAvailable": true,
+  "durationMs": 1234,
+  "items": [
+    {
+      "fingerprint": "fp-complete-001",
+      "severity": "HIGH",
+      "filePath": "src/auth/guard.go",
+      "startLine": 10,
+      "endLine": 18,
+      "ruleId": "AUTHZ-BYPASS",
+      "title": "Authorization check can be skipped",
+      "description": "The guard returns early when a header is present.",
+      "impact": "permite bypass de autorização",
+      "recommendation": "Validate the principal before branching.",
+      "status": "OPEN"
+    }
+  ],
+  "dependencies": [
+    {
+      "manifest": "pom.xml",
+      "packageName": "org.example:demo-lib",
+      "installedVersion": "1.0.0",
+      "fixedVersion": "1.0.1",
+      "cveId": "CVE-2026-0001",
+      "severity": "MEDIUM",
+      "description": "Synthetic advisory description for contract tests.",
+      "ecosystem": "maven"
+    }
+  ],
+  "analysisCoverage": {
+    "knowledge": {
+      "enabled": true,
+      "degraded": false,
+      "queries": 3,
+      "chunks": 12,
+      "surfaceCategories": ["http"],
+      "checklists": {
+        "contexts": 2,
+        "stackItems": 4,
+        "stackIds": ["go"]
+      }
+    },
+    "sca": {
+      "status": "ok",
+      "manifests": 1,
+      "dependenciesExtracted": 10,
+      "dependenciesQueried": 10,
+      "advisoryDbIngestedAt": "2026-12-01T00:00:00Z",
+      "coveredEcosystems": ["maven"],
+      "observedEcosystems": ["maven"],
+      "uncoveredEcosystems": []
+    },
+    "diagnostics": {
+      "candidatesParsed": 8,
+      "candidatesDropped": 1,
+      "lineRangesAdjusted": 0
+    }
+  }
+}

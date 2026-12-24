@@ -84,3 +84,18 @@ func TestBatchFailedErrorWithoutCode(t *testing.T) {
 		t.Fatalf("Error() = %q, want sentinel message when code empty", err.Error())
 	}
 }
+
+func TestRateLimitAndQuotaSentinelsAreTerminalAndDistinct(t *testing.T) {
+	for _, s := range []error{ErrRateLimited, ErrQuotaExceeded} {
+		wrapped := fmt.Errorf("submit batch 1: %w", s)
+		if !errors.Is(wrapped, s) {
+			t.Errorf("errors.Is(wrapped, %v) = false, want true", s)
+		}
+	}
+	if errors.Is(ErrRateLimited, ErrQuotaExceeded) || errors.Is(ErrQuotaExceeded, ErrRateLimited) {
+		t.Fatal("ErrRateLimited and ErrQuotaExceeded must be distinct")
+	}
+	if errors.Is(ErrRateLimited, ErrPollTimeout) || errors.Is(ErrQuotaExceeded, ErrBatchFailed) {
+		t.Fatal("rate/quota sentinels must not alias other sentinels")
+	}
+}

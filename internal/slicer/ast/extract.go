@@ -142,7 +142,7 @@ func pathRole(rel string) domain.FileRole {
 		return domain.RoleRepository
 	case containsAny(lower, "/service", "services/"):
 		return domain.RoleService
-	case containsAny(lower, "/handler", "/route", "/controller", "/api/", "/cmd/"):
+	case strings.HasPrefix(lower, "cmd/") || containsAny(lower, "/handler", "/route", "/controller", "/api/", "/cmd/"):
 		return domain.RoleEntrypoint
 	case containsAny(lower, "config", "next.config", "tsconfig"):
 		return domain.RoleConfig
@@ -208,6 +208,7 @@ func unquote(s string) string {
 // extractGo collects import paths, exported top-level symbols and router/ORM roles.
 func extractGo(root *sitter.Node, content []byte) fileFacts {
 	var f fileFacts
+	hasCobraCommand := false
 	walk(root, func(n *sitter.Node) {
 		switch n.Type() {
 		case "import_spec":
@@ -217,6 +218,10 @@ func extractGo(root *sitter.Node, content []byte) fileFacts {
 		case "function_declaration", "method_declaration", "type_spec":
 			if name := fieldText(n, "name", content); isExportedGo(name) {
 				f.symbols = append(f.symbols, name)
+			}
+		case "composite_literal":
+			if isCobraRunLiteral(n, content) {
+				hasCobraCommand = true
 			}
 		}
 	})
@@ -228,7 +233,64 @@ func extractGo(root *sitter.Node, content []byte) fileFacts {
 			f.roles = append(f.roles, domain.RoleEntrypoint)
 		}
 	}
+	// A Cobra command is an entrypoint only when the file imports cobra and
+	// builds a cobra.Command literal with a Run or RunE field. The check is
+	// structural (AST nodes), so comments and string literals never match.
+	if hasCobraCommand && hasCobraImport(f.imports) {
+		f.roles = append(f.roles, domain.RoleEntrypoint)
+	}
 	return f
+}
+
+// cobraImportPath is the module path of the Cobra command framework.
+const cobraImportPath = "github.com/spf13/cobra"
+
+// hasCobraImport reports whether any import is cobra or one of its subpackages.
+func hasCobraImport(imports []string) bool {
+	for _, imp := range imports {
+		if imp == cobraImportPath || strings.HasPrefix(imp, cobraImportPath+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// isCobraRunLiteral reports whether n is a composite literal of type
+// cobra.Command (qualified by the package identifier "cobra") that sets a Run
+// or RunE field by key. The package qualifier must be exactly "cobra"; the
+// import check in extractGo guards against unrelated packages with that name.
+func isCobraRunLiteral(n *sitter.Node, content []byte) bool {
+	typ := n.ChildByFieldName("type")
+	if typ == nil || typ.Type() != "qualified_type" {
+		return false
+	}
+	pkg := typ.ChildByFieldName("package")
+	name := typ.ChildByFieldName("name")
+	if pkg == nil || name == nil || pkg.Content(content) != "cobra" || name.Content(content) != "Command" {
+		return false
+	}
+	body := n.ChildByFieldName("body")
+	if body == nil || body.Type() != "literal_value" {
+		return false
+	}
+	for i := 0; i < int(body.NamedChildCount()); i++ {
+		el := body.NamedChild(i)
+		if el == nil || el.Type() != "keyed_element" {
+			continue
+		}
+		key := el.NamedChild(0)
+		if key == nil || key.Type() != "literal_element" || key.NamedChildCount() == 0 {
+			continue
+		}
+		ident := key.NamedChild(0)
+		if ident == nil || ident.Type() != "identifier" {
+			continue
+		}
+		if field := ident.Content(content); field == "Run" || field == "RunE" {
+			return true
+		}
+	}
+	return false
 }
 
 func isExportedGo(name string) bool {

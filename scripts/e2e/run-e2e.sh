@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run-e2e.sh - black-box E2E suite for the redalert binary against the local mock API.
 #
-# Runs 12 scenarios fully offline (loopback 127.0.0.1 only), isolates REDALERT_HOME
+# Runs 15 scenarios fully offline (loopback 127.0.0.1 only), isolates REDALERT_HOME
 # per scenario, and writes a sanitized e2e-report.md at the repository root.
 # Exit status: 0 when every scenario passes, 1 otherwise.
 #
@@ -366,6 +366,56 @@ check "saas_api_key absent after logout" absent 'saas_api_key' "$CASE_HOME/confi
 check "api_url preserved after logout" grep -qF 'api_url' "$CASE_HOME/config.yaml"
 end_case
 
+# 13 coverage, impact and SCA ecosystem reach the JSON report (additive fields)
+begin_case 13 "json report carries impact, ecosystem and analysisCoverage"
+rbk scan --path "$FIXTURE" --api-url "$MOCK_URL" --fail-on none --yes --format json --out "$CASE_HOME/coverage.json"
+check "coverage scan exits 0" [ "$RC" -eq 0 ]
+check "json report is valid JSON" json_ok "$CASE_HOME/coverage.json"
+check "schemaVersion stays 1.0" grep -qE '"schemaVersion"[[:space:]]*:[[:space:]]*"1\.0"' "$CASE_HOME/coverage.json"
+check "finding impact is exported" grep -qF 'An attacker with repository read access' "$CASE_HOME/coverage.json"
+check "sca ecosystem is exported" grep -qE '"ecosystem"[[:space:]]*:[[:space:]]*"maven"' "$CASE_HOME/coverage.json"
+check "analysisCoverage sca status ok" grep -qE '"status"[[:space:]]*:[[:space:]]*"ok"' "$CASE_HOME/coverage.json"
+check "analysisCoverage advisoryDbIngestedAt exported" grep -qF '2026-12-01T00:00:00Z' "$CASE_HOME/coverage.json"
+check "coverage.notEvaluated is present" grep -qF '"notEvaluated"' "$CASE_HOME/coverage.json"
+end_case
+
+# 14 SCA Go uncovered: no dependencies, uncovered ecosystem, no 'no vulnerabilities' claim
+begin_case 14 "SCA Go uncovered fixture is served without dependencies"
+GO_UUID="22222222-2222-4222-8222-222222222223"
+raw_poll=$(curl -fsS -H "Authorization: Bearer $E2E_KEY" "$MOCK_URL/v1/cli/analyses/$GO_UUID")
+i=0
+while [ "$i" -lt 3 ] && ! printf '%s' "$raw_poll" | grep -qF '"status":"COMPLETED"'; do
+  raw_poll=$(curl -fsS -H "Authorization: Bearer $E2E_KEY" "$MOCK_URL/v1/cli/analyses/$GO_UUID")
+  i=$((i + 1))
+done
+printf '%s' "$raw_poll" >"$CASE_DIR/go-analysis.json"
+check "go analysis COMPLETED" grep -qF '"status":"COMPLETED"' "$CASE_DIR/go-analysis.json"
+check "go analysis has no dependencies" absent '"packageName"' "$CASE_DIR/go-analysis.json"
+check "go SCA status ok" grep -qF '"status":"ok"' "$CASE_DIR/go-analysis.json"
+check "go is uncovered" grep -qF '"uncoveredEcosystems":["go"]' "$CASE_DIR/go-analysis.json"
+check "go analysisCoverage carries advisory block" grep -qF '"analysisCoverage"' "$CASE_DIR/go-analysis.json"
+check "no dependency claim for go in fixture" absent 'CVE-0000-0001' "$CASE_DIR/go-analysis.json"
+end_case
+
+# 15 429 with headers/body and terminal quota
+begin_case 15 "429 rate limit headers and quota terminal"
+arm '{"mode":"429","times":1,"retryAfterMs":1000}'
+hdr_status=$(curl -s -o "$CASE_DIR/429-body.json" -D "$CASE_DIR/429-headers.txt" -w '%{http_code}' \
+  -X POST -H "Authorization: Bearer $E2E_KEY" -H 'Content-Type: application/json' \
+  -d '{"batchIndex":0,"totalBatches":1,"files":[],"manifests":[]}' "$MOCK_URL/v1/cli/analyses" || true)
+check "429 returned on first submission" [ "$hdr_status" = 429 ]
+check "429 carries Retry-After" grep -qi '^Retry-After:' "$CASE_DIR/429-headers.txt"
+check "429 carries X-RateLimit-Limit" grep -qi '^X-RateLimit-Limit:' "$CASE_DIR/429-headers.txt"
+check "429 carries X-RateLimit-Remaining" grep -qi '^X-RateLimit-Remaining:' "$CASE_DIR/429-headers.txt"
+check "429 carries X-RateLimit-Reset" grep -qi '^X-RateLimit-Reset:' "$CASE_DIR/429-headers.txt"
+check "429 body has retryAfterSeconds" grep -qF '"retryAfterSeconds":1' "$CASE_DIR/429-body.json"
+check "429 body has traceId" grep -qF '"traceId"' "$CASE_DIR/429-body.json"
+arm '{"mode":"429quota","times":1}'
+rbk scan --path "$FIXTURE" --api-url "$MOCK_URL" --fail-on none --yes
+check "quota terminates the scan with exit 1" [ "$RC" -eq 1 ]
+check "quota error names the terminal code" grep -qF 'PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION' "$CASE_DIR/stderr"
+end_case
+
 # ---------------------------------------------------------------- report
 
 write_report() {
@@ -386,7 +436,7 @@ write_report() {
     awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6}' "$RESULTS"
     echo
     echo "## Scenario output (sanitized, truncated to 40 lines per stream)"
-    for n in $(seq 1 12); do
+    for n in $(seq 1 15); do
       dir="$WORK/case-$n"
       [ -d "$dir" ] || continue
       echo
@@ -398,7 +448,7 @@ write_report() {
     done
     echo
     echo "## Mock audit (sanitized request log per scenario)"
-    for n in $(seq 1 12); do
+    for n in $(seq 1 15); do
       f="$WORK/case-$n/mocklog.json"
       [ -f "$f" ] || continue
       echo

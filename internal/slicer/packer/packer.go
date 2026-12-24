@@ -63,10 +63,12 @@ var languageEcosystems = map[string][]string{
 // written inside the request's files array, including encoding/json's escaping
 // of <, >, & and control characters.
 type fileWireSize struct {
-	Path     string `json:"path"`
-	Language string `json:"language"`
-	Role     string `json:"role"`
-	Content  string `json:"content"`
+	Path     string   `json:"path"`
+	Language string   `json:"language"`
+	Role     string   `json:"role"`
+	Content  string   `json:"content"`
+	Symbols  []string `json:"symbols,omitempty"`
+	Imports  []string `json:"imports,omitempty"`
 }
 
 // manifestWireSize mirrors the manifest item serialized by the API client.
@@ -83,6 +85,8 @@ func fileItemCost(f domain.BatchFile) int {
 		Language: f.Language,
 		Role:     string(f.Role),
 		Content:  string(f.Content),
+		Symbols:  f.Symbols,
+		Imports:  f.Imports,
 	})
 	if err != nil {
 		return jsonUpperBound(f.Path) + jsonUpperBound(f.Language) +
@@ -109,6 +113,18 @@ func manifestItemCost(m domain.ManifestFile) int {
 // expand to at most six characters (\u00XX), plus the surrounding quotes.
 func jsonUpperBound(s string) int {
 	return 6*len(s) + 2
+}
+
+// isInfraLanguage reports whether the file language belongs to a curated
+// infrastructure file. Those files are never truncated: a source file that is
+// too large is cut to fit, but infrastructure must be sent whole or skipped.
+func isInfraLanguage(language string) bool {
+	switch language {
+	case "yaml", "dockerfile", "shell", "powershell":
+		return true
+	default:
+		return false
+	}
 }
 
 // truncateFileToFit returns a copy of f whose content is the longest prefix
@@ -147,18 +163,13 @@ type itemCosts struct {
 	manifests map[string]int
 }
 
-func newItemCosts(byPath map[string]domain.SourceFile, roleOf func(string) domain.FileRole, manifests []domain.ManifestFile) *itemCosts {
+func newItemCosts(byPath map[string]domain.SourceFile, roleOf func(string) domain.FileRole, metas map[string]domain.FileMetadata, manifests []domain.ManifestFile) *itemCosts {
 	c := &itemCosts{
 		files:     make(map[string]int, len(byPath)),
 		manifests: make(map[string]int, len(manifests)),
 	}
 	for p, f := range byPath {
-		c.files[p] = fileItemCost(domain.BatchFile{
-			Path:     f.Path,
-			Language: f.Language,
-			Role:     roleOf(p),
-			Content:  f.Content,
-		})
+		c.files[p] = fileItemCost(batchFileFrom(f, roleOf(p), metas[p]))
 	}
 	for _, m := range manifests {
 		if _, ok := c.manifests[m.Path]; !ok {
@@ -188,10 +199,11 @@ func (c *itemCosts) manifest(m domain.ManifestFile) int {
 // cohesive group that is grown by a breadth-first walk over the import graph
 // (both directions), visiting neighbours by role precedence then path. A file
 // already placed as a primary member of another group is reused only when it
-// is shared, and then only as context. A group whose files alone exceed the
-// budget is truncated to fit the remaining budget and logged by the slicer;
-// only when the envelope plus an empty file item cannot fit is it listed in
-// plan.Skipped with domain.SkipReasonBatchBudget.
+// is shared, and then only as context. A source file whose own item cost plus
+// the envelope exceeds the budget is truncated to fit the remaining budget and
+// logged by the slicer; a curated infrastructure file in that position is
+// listed in plan.Skipped with domain.SkipReasonBatchBudget and excluded from
+// every group, because infrastructure is never truncated.
 //
 // Per-batch guard ceilings (DefaultMaxFilesPerBatch files and
 // DefaultMaxManifestsPerBatch manifests) are always enforced, and manifests
@@ -216,6 +228,8 @@ func (c *itemCosts) manifest(m domain.ManifestFile) int {
 // envelope (Options.EnvelopeChars) plus each file/manifest item marshaled with
 // the same fields and tags as the API client, including JSON string escaping
 // and the commas separating array elements.
+// metas carries the per-file AST metadata whose normalized symbols and imports
+// are sent with each batch file; a missing entry means no metadata.
 func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]domain.FileMetadata, manifests []domain.ManifestFile, opts Options) (domain.BatchPlan, error) {
 	if g == nil {
 		return domain.BatchPlan{}, errors.New("packer: nil graph")
@@ -249,6 +263,9 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		}
 		return domain.RoleShared
 	}
+	fileOf := func(p string) domain.BatchFile {
+		return batchFileFrom(byPath[p], roleOf(p), metas[p])
+	}
 	// less orders paths by role precedence then path; it is total because paths are unique.
 	less := func(a, b string) int {
 		if c := domain.CompareRoles(roleOf(a), roleOf(b)); c != 0 {
@@ -264,8 +281,12 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 	}
 
 	allManifests := uniqueManifests(manifests)
-	costs := newItemCosts(byPath, roleOf, allManifests)
+	costs := newItemCosts(byPath, roleOf, metas, allManifests)
 
+	// A source file that cannot fit is truncated to the remaining budget
+	// instead of being silently discarded. The original content stays untouched
+	// in the scan result; only this batch item shrinks. Curated infrastructure
+	// files are never truncated: they are sent whole or listed as skipped.
 	var skipped []domain.SkippedFile
 	oversized := map[string]bool{}
 	var seeds []string
@@ -274,12 +295,13 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 		if !ok {
 			continue
 		}
-		bf := batchFileFrom(f, roleOf(p))
-		if envelope+costs.file(bf) > budget {
-			// A single file that cannot fit is truncated to the remaining
-			// budget instead of being silently discarded. The original content
-			// stays untouched in the scan result; only this batch item shrinks.
-			kept, fit := truncateFileToFit(bf, budget-envelope)
+		if envelope+costs.file(batchFileFrom(f, roleOf(p), metas[p])) > budget {
+			if isInfraLanguage(f.Language) {
+				oversized[p] = true
+				skipped = append(skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonBatchBudget})
+				continue
+			}
+			kept, fit := truncateFileToFit(batchFileFrom(f, roleOf(p), metas[p]), budget-envelope)
 			if !fit {
 				oversized[p] = true
 				skipped = append(skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonBatchBudget})
@@ -301,7 +323,7 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 			continue
 		}
 		b := newBatchBuilder(budget, envelope, costs, maxFiles, maxManifests)
-		b.addBatchFile(batchFileFrom(byPath[seed], roleOf(seed)))
+		b.addBatchFile(fileOf(seed))
 		assigned[seed] = true
 
 		queue := []string{seed}
@@ -324,13 +346,13 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 					if roleOf(nb) != domain.RoleShared || g.ImportedBy(nb) < 2 {
 						continue
 					}
-					nbFile := batchFileFrom(byPath[nb], roleOf(nb))
+					nbFile := fileOf(nb)
 					if b.fits(nbFile) {
 						b.addBatchFile(nbFile)
 					}
 					continue
 				}
-				nbFile := batchFileFrom(byPath[nb], roleOf(nb))
+				nbFile := fileOf(nb)
 				if !b.fits(nbFile) {
 					continue
 				}
@@ -689,14 +711,19 @@ func newBatchBuilder(budget, envelope int, costs *itemCosts, maxFiles, maxManife
 
 func (b *batchBuilder) has(p string) bool { return b.inBatch[p] }
 
-// batchFileFrom converts a scanned source file into a batch item.
-func batchFileFrom(f domain.SourceFile, role domain.FileRole) domain.BatchFile {
+// batchFileFrom converts a scanned source file into a batch item. Symbols and
+// imports come from the already computed metadata and are normalized by
+// domain.NormalizeBatchMetadata, the single source of caps and ordering.
+func batchFileFrom(f domain.SourceFile, role domain.FileRole, meta domain.FileMetadata) domain.BatchFile {
+	symbols, imports := domain.NormalizeBatchMetadata(meta.Symbols, meta.InternalImportHints)
 	return domain.BatchFile{
 		Path:      f.Path,
 		Language:  f.Language,
 		Role:      role,
 		Content:   f.Content,
 		SizeBytes: int64(len(f.Content)),
+		Symbols:   symbols,
+		Imports:   imports,
 	}
 }
 

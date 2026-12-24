@@ -188,7 +188,8 @@ func TestDependenciesFromWire(t *testing.T) {
 			FixedVersion:     "v0.17.0",
 			CveID:            "CVE-2023-44487",
 			Severity:         "high",
-			Summary:          "HTTP/2 rapid reset",
+			Description:      "HTTP/2 rapid reset",
+			Ecosystem:        "go",
 		}})
 		want := domain.DependencyVulnerability{
 			Manifest:         "go.mod",
@@ -197,7 +198,8 @@ func TestDependenciesFromWire(t *testing.T) {
 			FixedVersion:     "v0.17.0",
 			CveID:            "CVE-2023-44487",
 			Severity:         domain.SeverityHigh,
-			Summary:          "HTTP/2 rapid reset",
+			Description:      "HTTP/2 rapid reset",
+			Ecosystem:        "go",
 		}
 		if len(got) != 1 || got[0] != want {
 			t.Fatalf("dependenciesFromWire() = %+v, want [%+v]", got, want)

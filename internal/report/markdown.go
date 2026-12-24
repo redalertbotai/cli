@@ -3,6 +3,7 @@ package report
 import (
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
@@ -47,9 +48,9 @@ func (m markdownRenderer) Render(w io.Writer, r domain.ConsolidatedReport) error
 
 	writeMarkdownHeader(&b, r.Metadata, m.opts, m.text)
 	writeMarkdownExecutiveSummary(&b, r, m.text)
-	writeMarkdownSCA(&b, r.Dependencies, m.text)
+	writeMarkdownSCA(&b, r, m.text)
 	writeMarkdownFindings(&b, r.Findings, m.text)
-	writeMarkdownCoverage(&b, r.Coverage, r.Errors, m.text)
+	writeMarkdownCoverage(&b, r.Coverage, r.Errors, r.AnalysisCoverage, m.text)
 
 	if _, err := io.WriteString(w, b.String()); err != nil {
 		return fmt.Errorf("write markdown report: %w", err)
@@ -126,29 +127,115 @@ func postureText(r domain.ConsolidatedReport, text *reportCatalog) string {
 	return body
 }
 
-func writeMarkdownSCA(b *strings.Builder, deps []domain.DependencyVulnerability, text *reportCatalog) {
+func writeMarkdownSCA(b *strings.Builder, r domain.ConsolidatedReport, text *reportCatalog) {
 	fmt.Fprintf(b, "## %s\n\n", text.markdownSCA)
+	deps := r.Dependencies
 	if len(deps) == 0 {
-		b.WriteString(text.markdownNoDeps + "\n\n")
+		b.WriteString(scaEmptyMessage(r.AnalysisCoverage, text) + "\n\n")
 		return
 	}
 	b.WriteString(text.markdownSCAHeader + "\n")
-	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- | --- |\n")
 	for _, d := range deps {
 		fixed := escapeMDInline(d.FixedVersion)
 		if fixed == "" {
 			fixed = text.noFixAvailable
 		}
-		fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s |\n",
+		fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s |\n",
 			inlineOrDash(d.Manifest),
 			inlineOrDash(d.PackageName),
 			inlineOrDash(d.InstalledVersion),
 			fixed,
 			inlineOrDash(d.CveID),
 			d.Severity.String(),
+			inlineOrDash(d.Ecosystem),
 		)
 	}
 	b.WriteString("\n")
+
+	// Descriptions follow the table so the table rows stay contiguous.
+	for _, d := range deps {
+		desc := escapeMD(d.Description)
+		if desc == "" {
+			continue
+		}
+		fmt.Fprintf(b, "**%s** (%s):\n\n%s\n\n", inlineOrDash(d.CveID), inlineOrDash(d.PackageName), desc)
+	}
+}
+
+// scaEmptyMessage returns the Markdown SCA text shown when no dependency
+// vulnerabilities exist. It never claims "no vulnerabilities" for ecosystems the
+// engine did not evaluate, and falls back to the generic text when coverage is absent.
+func scaEmptyMessage(c *domain.AnalysisCoverage, text *reportCatalog) string {
+	if c == nil {
+		return text.markdownNoDeps
+	}
+	return scaCoverageMessage(c.Sca, text, escapeMDInline)
+}
+
+// scaCoverageMessage maps the SCA status and ecosystem coverage to a message.
+// The sanitize function is renderer-specific (Markdown or terminal) and is
+// applied to every engine-provided value that is interpolated.
+func scaCoverageMessage(s domain.ScaCoverage, text *reportCatalog, sanitize func(string) string) string {
+	switch s.Status {
+	case domain.ScaStatusDegraded:
+		return fmt.Sprintf(text.scaStatusDegradedText, sanitize(s.Status))
+	case domain.ScaStatusDisabled:
+		return fmt.Sprintf(text.scaStatusDisabledText, sanitize(s.Status))
+	case domain.ScaStatusSkipped:
+		return fmt.Sprintf(text.scaStatusSkippedText, sanitize(s.Status))
+	case domain.ScaStatusOK:
+		// A reported ok status is conclusive for the covered ecosystems below.
+	default:
+		// A coverage block without a known SCA status (for example a batch that
+		// reported knowledge coverage only) must never imply absence of findings.
+		return text.scaStatusUnknownText
+	}
+	if list := sortedUniqueNonEmpty(s.UncoveredEcosystems); len(list) > 0 {
+		return fmt.Sprintf(text.scaUncoveredFmt, joinSanitized(list, sanitize))
+	}
+	covered := text.coverageNone
+	if list := sortedUniqueNonEmpty(s.CoveredEcosystems); len(list) > 0 {
+		covered = joinSanitized(list, sanitize)
+	}
+	return fmt.Sprintf(text.scaNoVulnsCoveredFmt, covered)
+}
+
+// joinSanitized applies sanitize to each value and joins them with ", ".
+func joinSanitized(values []string, sanitize func(string) string) string {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		out = append(out, sanitize(v))
+	}
+	return strings.Join(out, ", ")
+}
+
+// sortedUniqueNonEmpty returns the sorted, de-duplicated, non-empty values of in.
+func sortedUniqueNonEmpty(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, v := range in {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// skippedReasonCap is the maximum number of paths listed per reason in the
+// human-readable outputs. The JSON contract keeps the complete list.
+const skippedReasonCap = 10
+
+// capPaths returns at most skippedReasonCap paths and the count of omitted ones.
+func capPaths(paths []string) ([]string, int) {
+	if len(paths) <= skippedReasonCap {
+		return paths, 0
+	}
+	return paths[:skippedReasonCap], len(paths) - skippedReasonCap
 }
 
 func writeMarkdownFindings(b *strings.Builder, findings []domain.Finding, text *reportCatalog) {
@@ -208,7 +295,7 @@ func writeMarkdownSection(b *strings.Builder, label, text string, catalog *repor
 	fmt.Fprintf(b, "**%s**\n\n%s\n\n", label, body)
 }
 
-func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure, text *reportCatalog) {
+func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure, ac *domain.AnalysisCoverage, text *reportCatalog) {
 	fmt.Fprintf(b, "## %s\n\n", text.markdownCoverage)
 	fmt.Fprintf(b, "- **%s:** %d\n", text.markdownFiles, c.FilesScanned)
 	fmt.Fprintf(b, "- **%s:** %d\n", text.markdownManifests, c.ManifestsScanned)
@@ -219,14 +306,10 @@ func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.
 	if len(c.Skipped) == 0 {
 		b.WriteString(text.markdownNoSkipped + "\n\n")
 	} else {
-		for _, group := range groupSkipped(c.Skipped) {
-			fmt.Fprintf(b, "**%s** (%d):\n\n", inlineOrDash(group.reason), len(group.paths))
-			for _, p := range group.paths {
-				fmt.Fprintf(b, "- %s\n", inlineOrDash(p))
-			}
-			b.WriteString("\n")
-		}
+		writeMarkdownSkippedGroups(b, c.Skipped, text)
 	}
+
+	writeMarkdownNotEvaluated(b, c.NotEvaluated, text)
 
 	if len(errs) > 0 {
 		fmt.Fprintf(b, "### %s\n\n", text.markdownFailures)
@@ -235,6 +318,94 @@ func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.
 		}
 		b.WriteString("\n")
 	}
+
+	if ac != nil {
+		writeMarkdownAnalysisCoverage(b, ac, text)
+	}
+}
+
+// writeMarkdownNotEvaluated renders infrastructure paths left unevaluated,
+// grouped by reason with the same per-reason cap as skipped files.
+func writeMarkdownNotEvaluated(b *strings.Builder, notEvaluated []domain.SkippedFile, text *reportCatalog) {
+	fmt.Fprintf(b, "### %s\n\n", text.coverageNotEvaluatedTitle)
+	if len(notEvaluated) == 0 {
+		b.WriteString(text.coverageNotEvaluatedNone + "\n\n")
+		return
+	}
+	fmt.Fprintf(b, "**%s:** %d\n\n", text.coverageNotEvaluatedCount, len(notEvaluated))
+	writeMarkdownSkippedGroups(b, notEvaluated, text)
+}
+
+// writeMarkdownSkippedGroups lists files grouped by reason, capping each group
+// at skippedReasonCap paths followed by an "... and N more" line.
+func writeMarkdownSkippedGroups(b *strings.Builder, files []domain.SkippedFile, text *reportCatalog) {
+	for _, group := range groupSkipped(files) {
+		shown, more := capPaths(group.paths)
+		fmt.Fprintf(b, "**%s** (%d):\n\n", inlineOrDash(group.reason), len(group.paths))
+		for _, p := range shown {
+			fmt.Fprintf(b, "- %s\n", inlineOrDash(p))
+		}
+		if more > 0 {
+			b.WriteString("- " + fmt.Sprintf(text.skippedMoreFmt, more) + "\n")
+		}
+		b.WriteString("\n")
+	}
+}
+
+// writeMarkdownAnalysisCoverage renders the engine coverage block: knowledge,
+// SCA and diagnostics. Only counts and states are written, never content.
+func writeMarkdownAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCoverage, text *reportCatalog) {
+	k := ac.Knowledge
+	fmt.Fprintf(b, "### %s\n\n", text.coverageKnowledgeTitle)
+	fmt.Fprintf(b, "- **%s:** %t\n", text.coverageKnowledgeEnabled, k.Enabled)
+	fmt.Fprintf(b, "- **%s:** %t\n", text.coverageKnowledgeDegraded, k.Degraded)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageKnowledgeQueries, k.Queries)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageKnowledgeChunks, k.Chunks)
+	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageKnowledgeSurface, listOrNone(k.SurfaceCategories, text))
+	fmt.Fprintf(b, "- **%s:** %d / %d / %s\n\n", text.coverageKnowledgeChecklists,
+		k.Checklists.Contexts, k.Checklists.StackItems, listOrNone(k.Checklists.StackIDs, text))
+
+	s := ac.Sca
+	fmt.Fprintf(b, "### %s\n\n", text.coverageScaTitle)
+	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaStatus, inlineOrDash(s.Status))
+	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaAdvisoryDB, inlineOrDash(advisoryTimestamp(s.AdvisoryDBIngestedAt, text)))
+	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageScaManifests, s.Manifests)
+	fmt.Fprintf(b, "- **%s:** %d / %d\n", text.coverageScaExtracted, s.DependenciesExtracted, s.DependenciesQueried)
+	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaCovered, listOrNone(s.CoveredEcosystems, text))
+	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaObserved, listOrNone(s.ObservedEcosystems, text))
+	fmt.Fprintf(b, "- **%s:** %s\n\n", text.coverageScaUncovered, listOrNone(s.UncoveredEcosystems, text))
+
+	d := ac.Diagnostics
+	if d.CandidatesDropped > 0 || d.LineRangesAdjusted > 0 {
+		fmt.Fprintf(b, "### %s\n\n", text.coverageDiagnosticsTitle)
+		if d.CandidatesDropped > 0 {
+			b.WriteString(fmt.Sprintf(text.coverageDroppedWarnFmt, d.CandidatesDropped) + "\n\n")
+		}
+		if d.LineRangesAdjusted > 0 {
+			b.WriteString(fmt.Sprintf(text.coverageRangeWarnFmt, d.LineRangesAdjusted) + "\n\n")
+		}
+	}
+}
+
+// advisoryTimestamp returns the timestamp, or the unknown label when empty.
+func advisoryTimestamp(ts string, text *reportCatalog) string {
+	if strings.TrimSpace(ts) == "" {
+		return text.coverageScaUnknown
+	}
+	return ts
+}
+
+// listOrNone joins sorted, escaped values with ", " or returns the none label.
+func listOrNone(in []string, text *reportCatalog) string {
+	list := sortedUniqueNonEmpty(in)
+	if len(list) == 0 {
+		return text.coverageNone
+	}
+	escaped := make([]string, 0, len(list))
+	for _, v := range list {
+		escaped = append(escaped, escapeMDInline(v))
+	}
+	return strings.Join(escaped, ", ")
 }
 
 // neutralizeFences replaces every run of three backticks with a single

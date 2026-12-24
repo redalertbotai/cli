@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
 
@@ -66,13 +67,16 @@ func (c *Client) RunBatches(ctx context.Context, batches []domain.AnalysisBatch,
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(effectiveConcurrency(c.opts.Concurrency))
+	// One gate per run: cooldown and the concurrency limit learned from 429
+	// responses are shared by every batch of this run.
+	gate := newSubmissionGate(effectiveConcurrency(c.opts.Concurrency), c.opts.Clock, c.opts.Sleeper)
 
 	var progressMu sync.Mutex
 	done := 0
 
 	for i, batch := range batches {
 		g.Go(func() error {
-			result, uuid, err := c.runBatch(gctx, batch, meta)
+			result, uuid, err := c.runBatch(gctx, gate, batch, meta)
 			if err != nil {
 				outcomes[i] = outcome{
 					failure: batchFailure(batch.Index, uuid, err),
@@ -138,20 +142,15 @@ func (c *Client) RunBatches(ctx context.Context, batches []domain.AnalysisBatch,
 // runBatch submits one batch and polls it to a terminal state. The returned
 // result has BatchIndex set to batch.Index; uuid is the accepted analysis UUID
 // when submission succeeded, so failures can still be linked to the analysis.
-func (c *Client) runBatch(ctx context.Context, batch domain.AnalysisBatch, meta RequestMeta) (domain.BatchResult, string, error) {
+func (c *Client) runBatch(ctx context.Context, gate *submissionGate, batch domain.AnalysisBatch, meta RequestMeta) (domain.BatchResult, string, error) {
 	// The payload is serialized, size-checked and compressed once here; every
-	// retry attempt reuses the same buffer.
+	// attempt reuses the same buffer.
 	payload, err := c.encodePayload(batch, meta)
 	if err != nil {
 		return domain.BatchResult{}, "", fmt.Errorf("submit: submit analysis batch %d: %w", batch.Index, err)
 	}
 
-	var ack domain.SubmissionAck
-	err = c.doWithRetry(ctx, func() error {
-		var submitErr error
-		ack, submitErr = c.submitPrepared(ctx, batch.Index, payload)
-		return submitErr
-	})
+	ack, err := c.submitWithGate(ctx, gate, batch.Index, payload)
 	if err != nil {
 		return domain.BatchResult{}, "", fmt.Errorf("submit: %w", err)
 	}
@@ -162,6 +161,53 @@ func (c *Client) runBatch(ctx context.Context, batch domain.AnalysisBatch, meta 
 	}
 	result.BatchIndex = batch.Index
 	return result, ack.AnalysisUUID, nil
+}
+
+// submitWithGate sends one prepared payload through the shared submission gate.
+// Each attempt acquires a slot (waiting out any shared cooldown), sends the
+// request and releases the slot. HTTP 429 never consumes MaxRetries: it records
+// the cooldown and concurrency limit on the gate and retries within the batch's
+// MaxRateWait budget. Quota exhaustion and an exhausted budget are terminal.
+// Transport and 5xx failures keep the doWithRetry policy per attempt.
+func (c *Client) submitWithGate(ctx context.Context, gate *submissionGate, batchIndex int, p encodedPayload) (domain.SubmissionAck, error) {
+	budget := rateBudget{max: c.opts.MaxRateWait}
+	for {
+		if err := gate.acquire(ctx, &budget); err != nil {
+			return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: %w", batchIndex, err)
+		}
+		var ack domain.SubmissionAck
+		err := c.doWithRetry(ctx, func() error {
+			var submitErr error
+			ack, submitErr = c.submitPrepared(ctx, batchIndex, p)
+			return submitErr
+		})
+		if err == nil {
+			gate.release()
+			return ack, nil
+		}
+
+		var rl *rateLimitError
+		if !errors.As(err, &rl) || rl.quota {
+			gate.release()
+			return domain.SubmissionAck{}, err
+		}
+		wait := rateLimitWait(rl)
+		if !budget.afford(wait) {
+			gate.release()
+			return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: %w", batchIndex, domain.ErrRateLimited)
+		}
+		// Record the shared cooldown before freeing the slot so a worker that is
+		// already waiting on the gate cannot submit during the cooldown window.
+		gate.onRateLimited(wait, rl.limit)
+		gate.release()
+		slog.Info("rate limited; retrying submission",
+			"batch", batchIndex,
+			"rate_limited", true,
+			"rate_limit_wait_ms", wait.Milliseconds(),
+			"rate_limit_limit", rl.limit,
+			"code", rl.code,
+		)
+	}
 }
 
 // batchFailure converts a batch error into the structured failure recorded in
@@ -185,6 +231,10 @@ func batchFailureCode(err error) string {
 		return "FAILED"
 	}
 	switch {
+	case errors.Is(err, domain.ErrQuotaExceeded):
+		return "QUOTA_EXCEEDED"
+	case errors.Is(err, domain.ErrRateLimited):
+		return "RATE_LIMITED"
 	case errors.Is(err, domain.ErrPollTimeout):
 		return "TIMEOUT"
 	case errors.Is(err, domain.ErrLLMOverrideRejected):

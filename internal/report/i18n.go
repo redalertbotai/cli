@@ -87,6 +87,38 @@ type reportCatalog struct {
 	markdownNoSkipped    string
 	markdownFailures     string
 	markdownBatchPrefix  string
+
+	// Analysis coverage, SCA status and not-evaluated labels (shared by Markdown and Terminal).
+	coverageNotEvaluatedTitle   string
+	coverageNotEvaluatedNone    string
+	coverageNotEvaluatedCount   string
+	coverageKnowledgeTitle      string
+	coverageKnowledgeEnabled    string
+	coverageKnowledgeDegraded   string
+	coverageKnowledgeQueries    string
+	coverageKnowledgeChunks     string
+	coverageKnowledgeSurface    string
+	coverageKnowledgeChecklists string
+	coverageScaTitle            string
+	coverageScaStatus           string
+	coverageScaAdvisoryDB       string
+	coverageScaUnknown          string
+	coverageScaManifests        string
+	coverageScaExtracted        string
+	coverageScaCovered          string
+	coverageScaObserved         string
+	coverageScaUncovered        string
+	coverageDiagnosticsTitle    string
+	coverageDroppedWarnFmt      string
+	coverageRangeWarnFmt        string
+	coverageNone                string
+	scaStatusDegradedText       string
+	scaStatusDisabledText       string
+	scaStatusSkippedText        string
+	scaStatusUnknownText        string
+	scaUncoveredFmt             string
+	scaNoVulnsCoveredFmt        string
+	skippedMoreFmt              string
 }
 
 var englishCatalog = reportCatalog{
@@ -152,7 +184,7 @@ var englishCatalog = reportCatalog{
 	markdownSummary:      "Executive Summary",
 	markdownSCA:          "Dependency Vulnerabilities (SCA)",
 	markdownNoDeps:       "No dependency vulnerabilities (SCA) were found in the scanned manifests.",
-	markdownSCAHeader:    "| Manifest | Package | Current Version | Fixed Version | CVE | Severity |",
+	markdownSCAHeader:    "| Manifest | Package | Current Version | Fixed Version | CVE | Severity | Ecosystem |",
 	markdownFindings:     "Code & Architecture Findings",
 	markdownNoFindings:   "No code or architecture findings were identified.",
 	markdownLocation:     "Location",
@@ -169,6 +201,37 @@ var englishCatalog = reportCatalog{
 	markdownNoSkipped:    "No files were skipped.",
 	markdownFailures:     "Batch Failures",
 	markdownBatchPrefix:  "Batch",
+
+	coverageNotEvaluatedTitle:   "Not evaluated (infrastructure not sent)",
+	coverageNotEvaluatedNone:    "No infrastructure files were left unevaluated.",
+	coverageNotEvaluatedCount:   "Not evaluated",
+	coverageKnowledgeTitle:      "Knowledge and checklists",
+	coverageKnowledgeEnabled:    "Knowledge enabled",
+	coverageKnowledgeDegraded:   "Knowledge degraded",
+	coverageKnowledgeQueries:    "Knowledge queries",
+	coverageKnowledgeChunks:     "Knowledge chunks",
+	coverageKnowledgeSurface:    "Surface categories",
+	coverageKnowledgeChecklists: "Checklists (contexts / stack items / stack IDs)",
+	coverageScaTitle:            "Software composition analysis (SCA)",
+	coverageScaStatus:           "SCA status",
+	coverageScaAdvisoryDB:       "Advisory database ingested at",
+	coverageScaUnknown:          "unknown",
+	coverageScaManifests:        "SCA manifests",
+	coverageScaExtracted:        "Dependencies extracted / queried",
+	coverageScaCovered:          "Covered ecosystems",
+	coverageScaObserved:         "Observed ecosystems",
+	coverageScaUncovered:        "Uncovered ecosystems",
+	coverageDiagnosticsTitle:    "Diagnostics",
+	coverageDroppedWarnFmt:      "Warning: %d candidate(s) were dropped during analysis.",
+	coverageRangeWarnFmt:        "Warning: %d line range(s) were adjusted during analysis.",
+	coverageNone:                "none",
+	scaStatusDegradedText:       "SCA did not complete the evaluation (status: %s). Dependency results may be incomplete.",
+	scaStatusDisabledText:       "SCA did not complete the evaluation (status: %s). No conclusion is drawn about dependencies.",
+	scaStatusSkippedText:        "SCA did not complete the evaluation (status: %s). No conclusion is drawn about dependencies.",
+	scaStatusUnknownText:        "SCA coverage was not reported for this scan; no conclusion is drawn about dependencies.",
+	scaUncoveredFmt:             "SCA did not evaluate %s; there is no conclusion for those ecosystems.",
+	scaNoVulnsCoveredFmt:        "No known vulnerabilities were found for the covered manifests (%s).",
+	skippedMoreFmt:              "... and %d more",
 }
 
 var ptBRCatalog = reportCatalog{
@@ -234,7 +297,7 @@ var ptBRCatalog = reportCatalog{
 	markdownSummary:      "Resumo Executivo",
 	markdownSCA:          "Vulnerabilidades de Dependências (SCA)",
 	markdownNoDeps:       "Nenhuma vulnerabilidade de dependência (SCA) foi encontrada nos manifestos analisados.",
-	markdownSCAHeader:    "| Manifesto | Pacote | Versão Atual | Versão Corrigida | CVE | Severidade |",
+	markdownSCAHeader:    "| Manifesto | Pacote | Versão Atual | Versão Corrigida | CVE | Severidade | Ecossistema |",
 	markdownFindings:     "Achados de Código e Arquitetura",
 	markdownNoFindings:   "Nenhum achado de código ou arquitetura foi identificado.",
 	markdownLocation:     "Local",
@@ -251,6 +314,37 @@ var ptBRCatalog = reportCatalog{
 	markdownNoSkipped:    "Nenhum arquivo foi ignorado.",
 	markdownFailures:     "Falhas de Lotes",
 	markdownBatchPrefix:  "Lote",
+
+	coverageNotEvaluatedTitle:   "Não avaliados (infraestrutura não enviada)",
+	coverageNotEvaluatedNone:    "Nenhum arquivo de infraestrutura ficou sem avaliação.",
+	coverageNotEvaluatedCount:   "Não avaliados",
+	coverageKnowledgeTitle:      "Conhecimento e checklists",
+	coverageKnowledgeEnabled:    "Conhecimento habilitado",
+	coverageKnowledgeDegraded:   "Conhecimento degradado",
+	coverageKnowledgeQueries:    "Consultas de conhecimento",
+	coverageKnowledgeChunks:     "Trechos de conhecimento",
+	coverageKnowledgeSurface:    "Categorias de superfície",
+	coverageKnowledgeChecklists: "Checklists (contextos / itens de stack / IDs de stack)",
+	coverageScaTitle:            "Análise de composição de software (SCA)",
+	coverageScaStatus:           "Status do SCA",
+	coverageScaAdvisoryDB:       "Base de advisories ingerida em",
+	coverageScaUnknown:          "desconhecido",
+	coverageScaManifests:        "Manifestos SCA",
+	coverageScaExtracted:        "Dependências extraídas / consultadas",
+	coverageScaCovered:          "Ecossistemas cobertos",
+	coverageScaObserved:         "Ecossistemas observados",
+	coverageScaUncovered:        "Ecossistemas não cobertos",
+	coverageDiagnosticsTitle:    "Diagnósticos",
+	coverageDroppedWarnFmt:      "Aviso: %d candidato(s) foram descartados durante a análise.",
+	coverageRangeWarnFmt:        "Aviso: %d intervalo(s) de linhas foram ajustados durante a análise.",
+	coverageNone:                "nenhum",
+	scaStatusDegradedText:       "O SCA não concluiu a avaliação (status: %s). Os resultados de dependências podem estar incompletos.",
+	scaStatusDisabledText:       "O SCA não concluiu a avaliação (status: %s). Nenhuma conclusão é feita sobre as dependências.",
+	scaStatusSkippedText:        "O SCA não concluiu a avaliação (status: %s). Nenhuma conclusão é feita sobre as dependências.",
+	scaStatusUnknownText:        "A cobertura do SCA não foi informada nesta análise; nenhuma conclusão é feita sobre as dependências.",
+	scaUncoveredFmt:             "O SCA não avaliou %s; não há conclusão para esses ecossistemas.",
+	scaNoVulnsCoveredFmt:        "Nenhuma vulnerabilidade conhecida foi encontrada nos manifestos cobertos (%s).",
+	skippedMoreFmt:              "... e mais %d",
 }
 
 func catalogFor(lang string) *reportCatalog {

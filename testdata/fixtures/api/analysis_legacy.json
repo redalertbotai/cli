@@ -1,0 +1,32 @@
+{
+  "analysisUuid": "00000000-0000-4000-8000-000000000002",
+  "status": "COMPLETED",
+  "errorCode": null,
+  "resultAvailable": true,
+  "durationMs": 900,
+  "items": [
+    {
+      "fingerprint": "fp-legacy-001",
+      "severity": "LOW",
+      "filePath": "src/legacy/util.go",
+      "startLine": 3,
+      "endLine": 5,
+      "ruleId": "LEGACY-RULE",
+      "title": "Legacy finding",
+      "description": "Synthetic legacy finding without impact.",
+      "recommendation": "Review the helper.",
+      "status": "OPEN"
+    }
+  ],
+  "dependencies": [
+    {
+      "manifest": "pom.xml",
+      "packageName": "org.example:old-lib",
+      "installedVersion": "0.9.0",
+      "fixedVersion": "0.9.1",
+      "cveId": "CVE-2025-0002",
+      "severity": "HIGH",
+      "summary": "Legacy summary field without description or ecosystem."
+    }
+  ]
+}

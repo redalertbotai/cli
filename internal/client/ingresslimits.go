@@ -3,8 +3,10 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 
 	"github.com/redalertbotai/cli/internal/domain"
@@ -19,20 +21,70 @@ type ingressLimitsWire struct {
 
 // CheckIngressLimits calls GET /v1/analysis/ingress-limits and returns the
 // effective runtime limits. HTTP 401/403 map to the same auth sentinels as the
-// other endpoints; other statuses return a generic error without body content.
+// other endpoints. HTTP 429 waits within the MaxRateWait budget and retries
+// once per granted wait without consuming MaxRetries; when the budget is spent
+// it returns ErrRateLimited, and quota exhaustion returns ErrQuotaExceeded.
+// Other statuses return a generic error without body content.
 func (c *Client) CheckIngressLimits(ctx context.Context) (domain.IngressLimits, error) {
+	budget := rateBudget{max: c.opts.MaxRateWait}
+	for {
+		limits, rl, err := c.fetchIngressLimits(ctx)
+		if err != nil {
+			return domain.IngressLimits{}, err
+		}
+		if rl == nil {
+			return limits, nil
+		}
+		if rl.quota {
+			return domain.IngressLimits{}, fmt.Errorf("check ingress limits: %w", domain.ErrQuotaExceeded)
+		}
+		wait := rateLimitWait(rl)
+		if !budget.afford(wait) {
+			return domain.IngressLimits{}, fmt.Errorf("check ingress limits: %w", domain.ErrRateLimited)
+		}
+		slog.Info("rate limited; retrying ingress limits",
+			"rate_limited", true,
+			"rate_limit_wait_ms", wait.Milliseconds(),
+			"rate_limit_limit", rl.limit,
+			"code", rl.code,
+		)
+		if err := c.opts.Sleeper.Sleep(ctx, wait); err != nil {
+			return domain.IngressLimits{}, fmt.Errorf("check ingress limits: wait aborted: %w", err)
+		}
+		budget.spend(wait)
+	}
+}
+
+// fetchIngressLimits performs one GET of the ingress limits. It returns a
+// non-nil *rateLimitError when the server answered 429.
+func (c *Client) fetchIngressLimits(ctx context.Context) (domain.IngressLimits, *rateLimitError, error) {
 	req, err := c.newRequest(ctx, http.MethodGet, "v1/analysis/ingress-limits", nil, "")
 	if err != nil {
-		return domain.IngressLimits{}, fmt.Errorf("check ingress limits: %w", err)
+		return domain.IngressLimits{}, nil, fmt.Errorf("check ingress limits: %w", err)
 	}
 	resp, err := c.doer.Do(req)
 	if err != nil {
-		return domain.IngressLimits{}, fmt.Errorf("check ingress limits: %w", err)
+		return domain.IngressLimits{}, nil, fmt.Errorf("check ingress limits: %w", err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
 		_ = resp.Body.Close()
 	}()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		apiErr := readAPIError(resp.Body)
+		rlErr := classifyRateLimit(resp, apiErr, "check ingress limits", codeSuffix(apiErr.Code), c.opts.Clock.Now())
+		var rl *rateLimitError
+		if errors.As(rlErr, &rl) {
+			return domain.IngressLimits{}, rl, nil
+		}
+		return domain.IngressLimits{}, nil, fmt.Errorf("check ingress limits: %w", domain.ErrRateLimited)
+	}
+	limits, err := decodeIngressResponse(resp)
+	return limits, nil, err
+}
+
+// decodeIngressResponse maps a non-429 response to limits or a generic error.
+func decodeIngressResponse(resp *http.Response) (domain.IngressLimits, error) {
 	switch resp.StatusCode {
 	case http.StatusOK:
 		var wire ingressLimitsWire
@@ -52,4 +104,12 @@ func (c *Client) CheckIngressLimits(ctx context.Context) (domain.IngressLimits, 
 	default:
 		return domain.IngressLimits{}, fmt.Errorf("check ingress limits: unexpected HTTP status %d", resp.StatusCode)
 	}
+}
+
+// codeSuffix renders the backend code as a message suffix, or "" when absent.
+func codeSuffix(code string) string {
+	if code == "" {
+		return ""
+	}
+	return " code=" + code
 }

@@ -29,7 +29,11 @@ type DependencyVulnerability struct {
 	FixedVersion     string
 	CveID            string
 	Severity         Severity
-	Summary          string
+	// Description is the engine's advisory text ("description" on the wire) and
+	// Ecosystem is the package ecosystem ("ecosystem" on the wire). The JSON
+	// report keeps the legacy "summary" key and populates it from Description.
+	Description string
+	Ecosystem   string
 }
 
 // BatchResult is the normalized outcome of one completed analysis batch.
@@ -41,6 +45,8 @@ type BatchResult struct {
 	Duration     time.Duration
 	Findings     []Finding
 	Dependencies []DependencyVulnerability
+	// AnalysisCoverage is the engine's coverage block for this batch, nil when absent.
+	AnalysisCoverage *AnalysisCoverage
 }
 
 // BatchFailure records a batch that did not complete successfully.
@@ -59,6 +65,9 @@ type Coverage struct {
 	CompletedBatches int
 	FailedBatches    int
 	Skipped          []SkippedFile
+	// NotEvaluated lists infrastructure paths that were intentionally not sent
+	// for analysis (see SkipReasonNotEvaluated), ordered by Path.
+	NotEvaluated []SkippedFile
 }
 
 // RawAnalysisResult aggregates every completed batch of a scan, plus the
@@ -68,6 +77,8 @@ type RawAnalysisResult struct {
 	Dependencies []DependencyVulnerability
 	Errors       []BatchFailure
 	Coverage     Coverage
+	// AnalysisCoverage is the merged engine coverage across batches, nil when none reported it.
+	AnalysisCoverage *AnalysisCoverage
 }
 
 // AuthStatus is the tenant state returned by GET /v1/cli/auth/status.

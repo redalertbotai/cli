@@ -36,9 +36,13 @@ const markdownGolden = `# Red Alert Bot — Security Audit Report
 
 ## Dependency Vulnerabilities (SCA)
 
-| Manifest | Package | Current Version | Fixed Version | CVE | Severity |
-| --- | --- | --- | --- | --- | --- |
-| pom.xml | jackson-databind | 2.9.8 | 2.9.10.8 | CVE-2019-12384 | HIGH |
+| Manifest | Package | Current Version | Fixed Version | CVE | Severity | Ecosystem |
+| --- | --- | --- | --- | --- | --- | --- |
+| pom.xml | jackson-databind | 2.9.8 | 2.9.10.8 | CVE-2019-12384 | HIGH | - |
+
+**CVE-2019-12384** (jackson-databind):
+
+Deserialization gadget chain.
 
 ## Code & Architecture Findings
 
@@ -119,6 +123,10 @@ _Not provided._
 **oversized** (1):
 
 - big/model.bin
+
+### Not evaluated (infrastructure not sent)
+
+No infrastructure files were left unevaluated.
 
 ### Batch Failures
 

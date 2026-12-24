@@ -179,20 +179,26 @@ key) and applies these guards:
   `REDALERT_MAX_BATCH_CHARS` can lower the budget explicitly and is clamped to
   the API value when the API reports one. Every batch also obeys the API guard
   ceilings of at most **200 files** and **50 manifests**.
-- **Oversized single files.** If one file alone exceeds the batch budget, its
-  content is truncated to fit the remaining budget and a clear warning is
-  logged; it is never silently discarded. A manifest that cannot fit is listed
-  as skipped with reason `batch_budget_exceeded`.
+- **Oversized single files.** If one source file alone exceeds the batch budget,
+  its content is truncated to fit the remaining budget and a clear warning is
+  logged; it is never silently discarded. Curated infrastructure files
+  (`--include-infra`) and manifests that cannot fit are never truncated: they
+  are listed as skipped with reason `batch_budget_exceeded`.
 - **Gzip request compression.** Every batch payload is gzip-compressed in
   memory (`Content-Encoding: gzip`) before upload; `--no-compression` sends
   plain JSON for troubleshooting. The compressed buffer is reused on retries.
   The character budget and the API's 2,000,000-byte ceiling are always measured
   on the **uncompressed** JSON, and a batch still consumes one quota unit once
   accepted.
-- **Retries with backoff.** HTTP `429` and `503` responses (and transport
-  failures) are retried with exponential backoff, honoring the `Retry-After`
-  header (seconds or HTTP-date) up to the configured cap. Terminal `4xx`
-  responses are never retried.
+- **Rate limits.** An HTTP `429` with a rate-limit code is not counted against
+  the retry budget. The CLI waits for `retryAfterSeconds` (or `Retry-After`),
+  shares that cooldown across all batches of the run, and lowers concurrency to
+  the `X-RateLimit-Limit` value when it is smaller. The total wait per batch is
+  bounded by `--max-rate-wait`. A quota `429` fails the batch immediately.
+- **Retries with backoff.** HTTP `503` responses and transport failures are
+  retried with exponential backoff, honoring the `Retry-After` header (seconds
+  or HTTP-date) up to the configured cap. Other terminal `4xx` responses are
+  never retried.
 - **Source handling.** Compression happens only in RAM. No `.gz` or other
   temporary file is written to disk, source code is sent only to the Red Alert
   Bot API, and nothing is retained locally after the run.
@@ -296,7 +302,9 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--max-batch-chars` | dynamic API limit (`250000` fallback) | Explicit per-batch character budget. Overrides the dynamic `maxDiffChars` / 85% `maxPayloadChars` limit when lower, and is clamped to the API value when the API reports one. Falls back to `REDALERT_MAX_BATCH_CHARS`; must be positive. |
 | `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`. On a `TRIAL` plan the default is reduced to `1` with a warning; an explicit value above `1` is kept but triggers a warning that it may be rate limited (HTTP `429`). |
 | `--no-compression` | `false` | Send analysis batches as plain JSON, without `Content-Encoding: gzip`. Useful for troubleshooting, and for staging smokes until the API accepts gzip (see [Operational note](#operational-note-no-compression)). |
-| `--poll-timeout` | `305s` | Maximum time to wait for each batch analysis to reach a terminal state. Must be positive. |
+| `--poll-timeout` | `360s` | Maximum time to wait for each batch analysis per phase: once while it is queued and, separately, once while it is processing (each phase starts its own deadline). The default is a 30-second margin over the server's 330-second job timeout. Must be positive. |
+| `--max-rate-wait` | `5m` | Maximum total time to wait per batch for HTTP `429` rate-limit responses before that batch fails with `RATE_LIMITED`. Honors the `retryAfterSeconds` body field, then `Retry-After`. Quota exhaustion (`PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION`) is terminal and is never retried. Must be positive. |
+| `--include-infra` | `false` | Analyze curated infrastructure files: GitHub Actions workflows (`.github/workflows/**/*.yml|yaml`), `Dockerfile*`, `docker-compose*.yml|yaml`, `.goreleaser.yaml|yml`, and `scripts/**/*.sh|ps1`. Without the flag they are not sent and are listed as *not evaluated* in the coverage. The flag still obeys ignore rules, the sensitive-file blocklist, size limits and the batch budget. |
 | `--yes`, `-y` | `false` | Submit without the confirmation prompt. Without it, a plan with more than 5 batches requires an interactive terminal and an explicit confirmation; a non-interactive run fails before submitting anything. |
 | `--llm-base-url` | — | BYOK: base URL of your own LLM endpoint. |
 | `--llm-api-key` | — | BYOK: API key for your LLM endpoint. Kept in memory for the invocation; never persisted or logged. |
@@ -307,6 +315,46 @@ BYOK flags are all-or-none: `--llm-base-url`, `--llm-api-key` and `--llm-model`
 must be provided together, otherwise the command fails before any work starts.
 
 Dry runs never print file contents.
+
+#### Coverage and not-evaluated files
+
+Coverage is reported honestly. Two lists are separate:
+
+- **Skipped** (`coverage.skipped`): files or manifests omitted for a reason
+  such as `batch_budget_exceeded`, `oversized` or `binary`.
+- **Not evaluated** (`coverage.notEvaluated`): curated infrastructure files that
+  were left out because `--include-infra` was not set. They were never read or
+  sent.
+
+The Markdown and terminal reports group skipped entries by reason and list the
+not-evaluated files, so a clean result is never mistaken for full coverage.
+
+The server's `analysisCoverage` block, when present, describes what the engine
+evaluated: knowledge sources and checklists (`knowledge`), SCA status with
+covered, observed and uncovered ecosystems and the advisory database ingestion
+time (`sca`), and parser diagnostics (`diagnostics`). Coverage is per ecosystem:
+
+- If SCA reports an observed ecosystem that is **not covered** (for example
+  `go`), the report states that SCA did not evaluate it and draws no conclusion
+  for it. It never says "no vulnerabilities" for an uncovered ecosystem.
+- If every observed ecosystem is covered and there are no dependency findings,
+  the report says no known vulnerabilities were found in the covered manifests.
+- If the server omits `analysisCoverage` (older API), the report uses the generic
+  SCA text and does not invent coverage.
+
+#### JSON report fields
+
+The JSON report keeps `schemaVersion` `1.0`. The following fields are additive:
+
+| Field | Description |
+|-------|-------------|
+| `dependencies[].ecosystem` | Package ecosystem reported for the SCA entry (for example `maven`). |
+| `dependencies[].summary` | Kept for compatibility; populated from the advisory description. |
+| `findings[].impact` | Real-world impact text supplied by the engine, when present. |
+| `coverage.notEvaluated` | Curated infrastructure files left out by default. Always an array. |
+| `analysisCoverage` | Engine coverage block (omitted when the server does not send it). |
+
+Consumers must ignore fields they do not recognize.
 
 #### Report formats
 
@@ -370,11 +418,11 @@ with ties broken by the lexicographically smallest path. For online scans the bu
 `GET /v1/analysis/ingress-limits` (`maxDiffChars`, capped at 85% of
 `maxPayloadChars`, with `250000` as the fallback), and can be lowered with
 `--max-batch-chars` or `REDALERT_MAX_BATCH_CHARS`. Offline dry runs use the
-fallback or the explicit flag/env value. If a single file exceeds the budget it
-is truncated to fit and a warning with path and byte counts is logged; it is
-never silently discarded. A manifest that cannot fit is listed as skipped with
-reason `batch_budget_exceeded` and appears in the coverage line of the dry-run
-report.
+fallback or the explicit flag/env value. If a single source file exceeds the
+budget it is truncated to fit and a warning with path and byte counts is logged;
+it is never silently discarded. Curated infrastructure files and manifests that
+cannot fit are never truncated: they are listed as skipped with reason
+`batch_budget_exceeded` and appear in the coverage line of the dry-run report.
 
 The dry-run report lists the batch count, the budget, and for each batch its
 file and manifest counts, character total and roles, followed by a coverage

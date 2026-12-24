@@ -1,0 +1,38 @@
+{
+  "analysisUuid": "00000000-0000-4000-8000-000000000003",
+  "status": "COMPLETED",
+  "errorCode": null,
+  "resultAvailable": true,
+  "durationMs": 640,
+  "items": [],
+  "dependencies": [],
+  "analysisCoverage": {
+    "knowledge": {
+      "enabled": true,
+      "degraded": true,
+      "queries": 2,
+      "chunks": 5,
+      "surfaceCategories": [],
+      "checklists": {
+        "contexts": 1,
+        "stackItems": 2,
+        "stackIds": ["go"]
+      }
+    },
+    "sca": {
+      "status": "ok",
+      "manifests": 1,
+      "dependenciesExtracted": 0,
+      "dependenciesQueried": 0,
+      "advisoryDbIngestedAt": "2026-12-01T00:00:00Z",
+      "coveredEcosystems": [],
+      "observedEcosystems": ["go"],
+      "uncoveredEcosystems": ["go"]
+    },
+    "diagnostics": {
+      "candidatesParsed": 4,
+      "candidatesDropped": 0,
+      "lineRangesAdjusted": 0
+    }
+  }
+}

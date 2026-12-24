@@ -70,8 +70,11 @@ func TestNewDefaults(t *testing.T) {
 	if o.MaxRetryWait != 60*time.Second {
 		t.Errorf("MaxRetryWait = %v, want 60s", o.MaxRetryWait)
 	}
-	if o.PollTimeout != 305*time.Second {
-		t.Errorf("PollTimeout = %v, want 305s", o.PollTimeout)
+	if o.PollTimeout != 360*time.Second {
+		t.Errorf("PollTimeout = %v, want 360s", o.PollTimeout)
+	}
+	if o.MaxRateWait != 5*time.Minute {
+		t.Errorf("MaxRateWait = %v, want 5m", o.MaxRateWait)
 	}
 	if o.Clock == nil || o.Sleeper == nil || o.HTTPDoer == nil {
 		t.Error("expected Clock, Sleeper and HTTPDoer defaults to be set")

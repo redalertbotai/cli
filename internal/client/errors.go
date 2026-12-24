@@ -18,9 +18,10 @@ import (
 // value that signals a rejected BYOK llmOverride.
 const codeLLMOverrideRejected = "LLM_OVERRIDE_REJECTED"
 
-// retryableError marks a failure the caller may retry: HTTP 429, HTTP 5xx and
-// transport errors. retryAfter carries the Retry-After hint of a 429 response,
-// or zero when the server sent none. The caller applies its own wait cap.
+// retryableError marks a failure doWithRetry may retry: HTTP 5xx (other than
+// 429) and transport errors. retryAfter carries the Retry-After hint of a 503
+// response, or zero when the server sent none. The caller applies its own wait
+// cap. HTTP 429 is never retryable here; see rateLimitError.
 type retryableError struct {
 	err        error
 	retryAfter time.Duration
@@ -33,8 +34,8 @@ func (e *retryableError) Error() string { return e.err.Error() }
 func (e *retryableError) Unwrap() error { return e.err }
 
 // isRetryable reports whether err is classified as retryable and returns its
-// Retry-After hint. Terminal errors, including 400, 401, 403, 413 and 422, are
-// never retryable.
+// Retry-After hint. Terminal errors, including 400, 401, 403, 413, 422 and
+// every rate-limit (429) response, are never retryable here.
 func isRetryable(err error) (bool, time.Duration) {
 	var re *retryableError
 	if errors.As(err, &re) {
@@ -47,8 +48,9 @@ func isRetryable(err error) (bool, time.Duration) {
 // Only code and details are used. The backend message is never surfaced, since
 // it may echo request content.
 type apiErrorWire struct {
-	Code    string               `json:"code"`
-	Details []apiErrorDetailWire `json:"details"`
+	Code              string               `json:"code"`
+	RetryAfterSeconds int                  `json:"retryAfterSeconds"`
+	Details           []apiErrorDetailWire `json:"details"`
 }
 
 // apiErrorDetailWire is one ApiErrorDetail entry (field, message).
@@ -96,10 +98,7 @@ func classifyStatus(resp *http.Response, op string, now time.Time) error {
 		}
 		return fmt.Errorf("%s: HTTP 422 unprocessable batch%s: %w", op, code, domain.ErrBatchRejected)
 	case http.StatusTooManyRequests:
-		return &retryableError{
-			err:        fmt.Errorf("%s: HTTP 429 rate limited%s", op, code),
-			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), now),
-		}
+		return classifyRateLimit(resp, apiErr, op, code, now)
 	case http.StatusServiceUnavailable:
 		return &retryableError{
 			err:        fmt.Errorf("%s: HTTP 503 unavailable%s", op, code),
@@ -111,6 +110,36 @@ func classifyStatus(resp *http.Response, op string, now time.Time) error {
 		return &retryableError{err: fmt.Errorf("%s: HTTP %d%s", op, resp.StatusCode, code)}
 	}
 	return fmt.Errorf("%s: unexpected HTTP status %d%s", op, resp.StatusCode, code)
+}
+
+// classifyRateLimit maps HTTP 429 to a rateLimitError. The wait prefers the
+// body retryAfterSeconds (positive integer), then the Retry-After header (seconds
+// or HTTP-date), then 1s. The limit comes from X-RateLimit-Limit when it is a
+// positive integer. Quota exhaustion is flagged by the backend code. Headers and
+// body are read here only and never copied into the message.
+func classifyRateLimit(resp *http.Response, apiErr apiErrorWire, op, code string, now time.Time) error {
+	wait := time.Duration(0)
+	if apiErr.RetryAfterSeconds > 0 {
+		wait = time.Duration(apiErr.RetryAfterSeconds) * time.Second
+	} else {
+		wait = parseRetryAfter(resp.Header.Get("Retry-After"), now)
+	}
+	limit := 0
+	if n, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-RateLimit-Limit"))); err == nil && n > 0 {
+		limit = n
+	}
+	quota := apiErr.Code == quotaExceededCode
+	msg := fmt.Sprintf("%s: HTTP 429 rate limited%s", op, code)
+	if quota {
+		msg = fmt.Sprintf("%s: HTTP 429 quota exceeded%s", op, code)
+	}
+	return &rateLimitError{
+		err:   errors.New(msg),
+		wait:  wait,
+		limit: limit,
+		quota: quota,
+		code:  apiErr.Code,
+	}
 }
 
 // maxPayloadFromDetails returns the integer value of the "maxPayloadChars"
@@ -200,6 +229,7 @@ func findingsFromWire(items []analysisFindingWire) []domain.Finding {
 			StartLine:      it.StartLine,
 			EndLine:        it.EndLine,
 			Description:    it.Description,
+			Impact:         it.Impact,
 			Recommendation: it.Recommendation,
 		})
 	}
@@ -210,9 +240,11 @@ func findingsFromWire(items []analysisFindingWire) []domain.Finding {
 }
 
 // dependenciesFromWire converts AnalysisResponse.dependencies into domain SCA
-// vulnerabilities. A missing or null list yields an empty, non-nil slice so the
-// JSON output is always []. Unknown severities follow the same fallback as
-// findingsFromWire.
+// vulnerabilities. The engine "description" maps to Description and "ecosystem"
+// to Ecosystem; Summary is never filled from the description, so an absent
+// description stays empty instead of being silently replaced. A missing or null
+// list yields an empty, non-nil slice so the JSON output is always []. Unknown
+// severities follow the same fallback as findingsFromWire.
 func dependenciesFromWire(deps []analysisDependencyWire) []domain.DependencyVulnerability {
 	out := make([]domain.DependencyVulnerability, 0, len(deps))
 	unknown := false
@@ -226,7 +258,8 @@ func dependenciesFromWire(deps []analysisDependencyWire) []domain.DependencyVuln
 			FixedVersion:     d.FixedVersion,
 			CveID:            d.CveID,
 			Severity:         sev,
-			Summary:          d.Summary,
+			Description:      d.Description,
+			Ecosystem:        d.Ecosystem,
 		})
 	}
 	if unknown {

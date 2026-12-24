@@ -27,6 +27,13 @@ var (
 	ErrBatchFailed = errors.New("batch analysis failed")
 	// ErrPollTimeout means a batch did not reach a terminal state before its poll deadline.
 	ErrPollTimeout = errors.New("poll timeout waiting for analysis")
+	// ErrRateLimited means the backend kept answering HTTP 429 (rate limit) past the
+	// configured wait budget. Terminal and not retryable within the same run; the
+	// client maps it to a RATE_LIMITED batch failure.
+	ErrRateLimited = errors.New("rate limited by analysis API")
+	// ErrQuotaExceeded means the tenant analysis quota is exhausted (HTTP 429 with a
+	// quota code). Terminal and not retryable; the client maps it to QUOTA_EXCEEDED.
+	ErrQuotaExceeded = errors.New("analysis quota exceeded")
 )
 
 // PayloadTooLargeError describes a payload rejected because it exceeds the

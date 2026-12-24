@@ -28,6 +28,7 @@ Highest severity: CRITICAL
 
 Dependency Vulnerabilities (SCA): 1
   HIGH     jackson-databind 2.9.8 -> 2.9.10.8  CVE-2019-12384  (pom.xml)
+           Deserialization gadget chain.
 
 Code & Architecture Findings: 4
 [1] [CRITICAL] CWE-502 — Unsafe deserialization
@@ -62,6 +63,7 @@ Scan Coverage
   Skipped files:     1
     oversized:
       - big/model.bin
+  Not evaluated (infrastructure not sent): none
   Batch failures:
     - batch 2 [TIMEOUT]: poll deadline exceeded
 `

@@ -21,6 +21,9 @@ const (
 	// seededAnalysisUUID is the analysis that is COMPLETED on its first poll.
 	// It is outside the 00000000-... range used for submissions.
 	seededAnalysisUUID = "11111111-1111-4111-8111-111111111111"
+	// seededGoUncoveredUUID is COMPLETED on its first poll with SCA status ok
+	// for an uncovered Go ecosystem and no dependencies.
+	seededGoUncoveredUUID = "22222222-2222-4222-8222-222222222223"
 )
 
 func main() {
@@ -47,11 +50,14 @@ func run() error {
 	return mockserver.Serve(ctx, addr, handler)
 }
 
-// newHandler builds the mock with the seeded completed analysis.
+// newHandler builds the mock with the seeded completed analyses.
 func newHandler() (http.Handler, error) {
 	srv := mockserver.New()
 	if err := srv.SeedCompleted(seededAnalysisUUID); err != nil {
 		return nil, fmt.Errorf("seed harness state: %w", err)
+	}
+	if err := srv.SeedCompletedGoUncovered(seededGoUncoveredUUID); err != nil {
+		return nil, fmt.Errorf("seed harness go state: %w", err)
 	}
 	return srv.Handler(), nil
 }

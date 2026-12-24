@@ -87,6 +87,12 @@ func Build(ctx context.Context, res domain.ScanResult, opts PackOptions) (Sliced
 		if err := ctx.Err(); err != nil {
 			return Sliced{}, fmt.Errorf("slice workspace: %w", err)
 		}
+		if isInfraLanguage(f.Language) {
+			// Infrastructure files are configuration: they get a fixed config
+			// role and no metadata, and are never parsed by Tree-sitter.
+			metas[f.Path] = domain.FileMetadata{Role: domain.RoleConfig}
+			continue
+		}
 		meta, err := parser.Extract(f.Path, f.Content)
 		if err != nil {
 			logger.Warn("file extraction failed; using shared fallback", "path", f.Path, "language", f.Language)
@@ -113,9 +119,11 @@ func Build(ctx context.Context, res domain.ScanResult, opts PackOptions) (Sliced
 }
 
 // PackBatches packs an already built Sliced graph into budgeted batches. It is
-// deterministic for identical inputs. Files or manifests whose cost alone
-// exceeds the budget are listed in Skipped with domain.SkipReasonBatchBudget
-// and a warning is logged with their paths only.
+// deterministic for identical inputs. A source file whose cost alone exceeds the
+// budget is truncated to fit and a warning is logged with path and byte counts;
+// curated infrastructure files and manifests whose cost alone exceeds the budget
+// are listed in Skipped with domain.SkipReasonBatchBudget and are never
+// truncated.
 func PackBatches(sl Sliced, manifests []domain.ManifestFile, opts PackOptions) (domain.BatchPlan, error) {
 	if sl.graph == nil {
 		return domain.BatchPlan{}, fmt.Errorf("pack batches: sliced graph is not built")
@@ -220,6 +228,17 @@ func resolveGraphOptions(root string, manifests []domain.ManifestFile) (graph.Op
 	}
 	opt.BaseURL, opt.Paths = ast.LoadTSAliases(raw)
 	return opt, nil
+}
+
+// isInfraLanguage reports whether language is an infrastructure/configuration
+// language whose files are classified as RoleConfig without AST parsing.
+func isInfraLanguage(language string) bool {
+	switch language {
+	case "yaml", "dockerfile", "shell", "powershell":
+		return true
+	default:
+		return false
+	}
 }
 
 func loggerOrDiscard(l *slog.Logger) *slog.Logger {

@@ -24,6 +24,17 @@ const (
 	Mode401 = "401"
 	Mode429 = "429"
 	Mode422 = "422"
+	// ModeQuota429 answers 429 with the terminal quota code; it is not retryable.
+	ModeQuota429 = "429quota"
+)
+
+// quotaExceededCode is the 429 error code of a terminal analysis quota.
+const quotaExceededCode = "PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION"
+
+// Analysis variants selecting the fixture payload served on completion.
+const (
+	variantMaven = "maven"
+	variantGo    = "go-uncovered"
 )
 
 const (
@@ -55,7 +66,8 @@ type RequestLog struct {
 // analysis tracks how many times an analysis has been polled. The state
 // machine is driven by poll count, so transitions do not depend on wall time.
 type analysis struct {
-	polls int
+	polls   int
+	variant string
 }
 
 // Server holds the in-memory mock state. The zero value is not usable; call New.
@@ -66,6 +78,7 @@ type Server struct {
 	retryAfterMs int
 	nextID       int
 	analyses     map[string]*analysis
+	seeds        map[string]string // seeded uuid -> variant, restored by reset
 	requests     []RequestLog
 }
 
@@ -74,6 +87,7 @@ func New() *Server {
 	return &Server{
 		mode:     ModeOK,
 		analyses: make(map[string]*analysis),
+		seeds:    make(map[string]string),
 		requests: []RequestLog{},
 	}
 }
@@ -83,7 +97,7 @@ func New() *Server {
 // the server is reset or re-armed.
 func (s *Server) Arm(mode string, times, retryAfterMs int) error {
 	switch mode {
-	case ModeOK, Mode401, Mode429, Mode422:
+	case ModeOK, Mode401, Mode429, ModeQuota429, Mode422:
 	default:
 		return fmt.Errorf("unknown mode %q", mode)
 	}
@@ -106,12 +120,24 @@ func (s *Server) Arm(mode string, times, retryAfterMs int) error {
 
 // SeedCompleted registers an analysis that is already COMPLETED on its first poll.
 func (s *Server) SeedCompleted(uuid string) error {
+	return s.seed(uuid, variantMaven)
+}
+
+// SeedCompletedGoUncovered registers an analysis whose SCA observed the Go
+// ecosystem but has no advisory coverage for it: no dependencies, and the
+// analysisCoverage block lists "go" as uncovered.
+func (s *Server) SeedCompletedGoUncovered(uuid string) error {
+	return s.seed(uuid, variantGo)
+}
+
+func (s *Server) seed(uuid, variant string) error {
 	if !uuidPattern.MatchString(uuid) {
 		return fmt.Errorf("seed analysis: invalid uuid format")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.analyses[uuid] = &analysis{polls: completedAfterPolls}
+	s.analyses[uuid] = &analysis{polls: completedAfterPolls, variant: variant}
+	s.seeds[uuid] = variant
 	return nil
 }
 
@@ -226,7 +252,11 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	retryAfterMs, rateLimited := s.consumeLocked(Mode429)
+	quotaHit := false
 	if !rateLimited {
+		_, quotaHit = s.consumeLocked(ModeQuota429)
+	}
+	if !rateLimited && !quotaHit {
 		_, rejected := s.consumeLocked(Mode422)
 		if rejected {
 			s.mu.Unlock()
@@ -234,15 +264,27 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if quotaHit {
+		s.mu.Unlock()
+		writeRateLimit(w, rateLimitResponse{
+			Code:    quotaExceededCode,
+			Message: "Analysis quota exceeded for this plan.",
+			TraceID: "e2e-trace-quota",
+		}, 0)
+		return
+	}
 	if rateLimited {
 		s.mu.Unlock()
-		w.Header().Set("Retry-After", retryAfterSeconds(retryAfterMs))
-		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED")
+		writeRateLimit(w, rateLimitResponse{
+			Code:    "RATE_LIMITED",
+			Message: "Too many requests. Retry after the indicated delay.",
+			TraceID: "e2e-trace-rate",
+		}, retryAfterMs)
 		return
 	}
 	s.nextID++
 	uuid := fmt.Sprintf("00000000-0000-4000-8000-%012d", s.nextID)
-	s.analyses[uuid] = &analysis{}
+	s.analyses[uuid] = &analysis{variant: variantMaven}
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusAccepted, acceptedResponse{
@@ -255,12 +297,77 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 type analysisResponse struct {
-	AnalysisUUID    string       `json:"analysisUuid"`
-	Status          string       `json:"status"`
-	ResultAvailable bool         `json:"resultAvailable"`
-	DurationMs      int64        `json:"durationMs"`
-	Items           []finding    `json:"items,omitempty"`
-	Dependencies    []dependency `json:"dependencies,omitempty"`
+	AnalysisUUID     string       `json:"analysisUuid"`
+	Status           string       `json:"status"`
+	ResultAvailable  bool         `json:"resultAvailable"`
+	DurationMs       int64        `json:"durationMs"`
+	Items            []finding    `json:"items,omitempty"`
+	Dependencies     []dependency `json:"dependencies,omitempty"`
+	AnalysisCoverage *coverage    `json:"analysisCoverage,omitempty"`
+}
+
+// variantOf returns the stored analysis variant, defaulting to the Maven fixture.
+func variantOf(s *Server, uuid string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a, ok := s.analyses[uuid]; ok && a.variant != "" {
+		return a.variant
+	}
+	return variantMaven
+}
+
+// completedResponse builds the COMPLETED payload for a variant. The Go variant
+// has no dependencies and reports the uncovered "go" ecosystem.
+func completedResponse(uuid, variant string) analysisResponse {
+	resp := analysisResponse{
+		AnalysisUUID:    uuid,
+		Status:          "COMPLETED",
+		ResultAvailable: true,
+		DurationMs:      reportedDurationMs,
+		Items:           fixtureFindings(),
+	}
+	if variant == variantGo {
+		c := fixtureGoUncoveredCoverage()
+		resp.AnalysisCoverage = &c
+		return resp
+	}
+	c := fixtureCoverage()
+	resp.Dependencies = fixtureDependencies()
+	resp.AnalysisCoverage = &c
+	return resp
+}
+
+// rateLimitResponse is the body of a 429 response: the code, a human message,
+// the retry delay in seconds and the trace identifier. It carries no secrets.
+type rateLimitResponse struct {
+	Code              string `json:"code"`
+	Message           string `json:"message"`
+	RetryAfterSeconds int    `json:"retryAfterSeconds"`
+	TraceID           string `json:"traceId"`
+}
+
+// writeRateLimit writes a 429 with the rate-limit headers and a JSON body. A
+// retryMs of zero marks a terminal response (quota) with no retry hint.
+func writeRateLimit(w http.ResponseWriter, body rateLimitResponse, retryMs int) {
+	const rateLimitTotal = 10
+	w.Header().Set("X-RateLimit-Limit", fmt.Sprintf("%d", rateLimitTotal))
+	w.Header().Set("X-RateLimit-Remaining", "0")
+	w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", 1767225600))
+	if retryMs > 0 {
+		secs := retryAfterSecondsInt(retryMs)
+		body.RetryAfterSeconds = secs
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", secs))
+	}
+	writeJSON(w, http.StatusTooManyRequests, body)
+}
+
+// retryAfterSecondsInt rounds a millisecond delay up to whole seconds (minimum 1).
+func retryAfterSecondsInt(ms int) int {
+	secs := (ms + 999) / 1000
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
 }
 
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
@@ -294,14 +401,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	case polls == 2:
 		writeJSON(w, http.StatusOK, analysisResponse{AnalysisUUID: uuid, Status: "PROCESSING"})
 	default:
-		writeJSON(w, http.StatusOK, analysisResponse{
-			AnalysisUUID:    uuid,
-			Status:          "COMPLETED",
-			ResultAvailable: true,
-			DurationMs:      reportedDurationMs,
-			Items:           fixtureFindings(),
-			Dependencies:    fixtureDependencies(),
-		})
+		writeJSON(w, http.StatusOK, completedResponse(uuid, variantOf(s, uuid)))
 	}
 }
 
@@ -340,6 +440,10 @@ func (s *Server) handleReset(w http.ResponseWriter, _ *http.Request) {
 	s.times = 0
 	s.retryAfterMs = 0
 	s.analyses = make(map[string]*analysis)
+	// Seeded analyses are harness fixtures: reset restores them instead of dropping them.
+	for uuid, variant := range s.seeds {
+		s.analyses[uuid] = &analysis{polls: completedAfterPolls, variant: variant}
+	}
 	s.requests = []RequestLog{}
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reset"})
@@ -390,14 +494,6 @@ func present(r *http.Request) bool {
 func hasBearer(r *http.Request) bool {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	return ok && strings.TrimSpace(token) != ""
-}
-
-func retryAfterSeconds(ms int) string {
-	secs := (ms + 999) / 1000
-	if secs < 1 {
-		secs = 1
-	}
-	return fmt.Sprintf("%d", secs)
 }
 
 func truncate(s string, limit int) string {
