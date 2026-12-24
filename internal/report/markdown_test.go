@@ -279,6 +279,49 @@ func TestMarkdownNeverEmitsANSI(t *testing.T) {
 	}
 }
 
+func TestMarkdownStripsANSIControlSequences(t *testing.T) {
+	raw := domain.RawAnalysisResult{
+		Findings: []domain.Finding{{
+			Fingerprint:    "fp-1",
+			Severity:       domain.SeverityHigh,
+			Category:       "CWE-79\x1b[31m",
+			File:           "src/evil\x1b]52;c;payload\x07.go",
+			StartLine:      1,
+			Title:          "title\x1b[31mred\x7f",
+			Description:    "desc\x1b]0;osc\x07",
+			Impact:         "impact\x1b[2J",
+			Recommendation: "fix\x1b[0m",
+		}},
+		Dependencies: []domain.DependencyVulnerability{{
+			Manifest:         "pom\x1b.xml",
+			PackageName:      "pkg\x07",
+			CveID:            "CVE-1\x1b[31m",
+			Severity:         domain.SeverityMedium,
+			InstalledVersion: "1.0\x7f",
+		}},
+		Errors: []domain.BatchFailure{{BatchIndex: 1, Code: "BAD\x1b[31m", Message: "msg\x07"}},
+		Coverage: domain.Coverage{
+			FilesScanned: 1,
+			TotalBatches: 1,
+			Skipped:      []domain.SkippedFile{{Path: "skip\x1bpath", Reason: "binary\x7f"}},
+		},
+	}
+	report := domain.Consolidate(raw, domain.ReportMetadata{
+		Scope: "full\x1b", Branch: "main\x07", CommitSHA: "abc\x1b[31m", Stacks: []string{"go\x1b"},
+	})
+	out := renderMarkdown(t, fixedOptions(), report)
+	for _, bad := range []string{"\x1b", "\x07", "\x7f"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("markdown output still contains control character %q:\n%q", bad, out)
+		}
+	}
+	for _, want := range []string{"title", "desc", "src/evil", "CVE-1"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("sanitized markdown output missing visible text %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestMarkdownRedactsFreeText(t *testing.T) {
 	out := renderMarkdown(t, fixedOptions(), fixtureReport(t))
 	for _, secret := range []string{"abcdef123456", "supersecret"} {

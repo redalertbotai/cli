@@ -252,7 +252,7 @@ func neutralizeFences(s string) string {
 // of leading indentation (which would open a code block) and lines that open
 // block constructs are backslash-escaped. Runs of blank lines collapse to one.
 func escapeMD(s string) string {
-	s = neutralizeFences(redactText(s))
+	s = neutralizeFences(domain.SanitizeControl(redactText(s)))
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 
@@ -306,7 +306,7 @@ func orderedMarkerIndex(line string) int {
 // as a table cell, heading or file path. All whitespace, including newlines,
 // collapses to single spaces, and inline Markdown syntax is backslash-escaped.
 func escapeMDInline(s string) string {
-	s = neutralizeFences(redactText(s))
+	s = neutralizeFences(domain.SanitizeControl(redactText(s)))
 	s = strings.Join(strings.Fields(s), " ")
 	// Preserve bold-emphasis markers (**text**) instead of escaping each star.
 	const placeholder = "\x00BOLD\x00"
