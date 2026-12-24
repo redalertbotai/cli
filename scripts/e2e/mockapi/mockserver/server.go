@@ -92,6 +92,29 @@ func New() *Server {
 	}
 }
 
+// Deterministic analysis identifiers seeded in the E2E mock. They live outside
+// the 00000000-... range used for submitted batches so the mock can serve them
+// before any scan runs.
+const (
+	SeededAnalysisUUID    = "11111111-1111-4111-8111-111111111111"
+	SeededGoUncoveredUUID = "22222222-2222-4222-8222-222222222223"
+)
+
+// NewSeeded returns a Server with the deterministic E2E analyses already
+// COMPLETED on their first poll: one Maven analysis with SCA coverage, and one
+// Go-uncovered analysis with no dependencies. Both the Docker mock and the
+// local harness use it so CI and local E2E share the same seed state.
+func NewSeeded() (*Server, error) {
+	s := New()
+	if err := s.SeedCompleted(SeededAnalysisUUID); err != nil {
+		return nil, fmt.Errorf("seed %s: %w", SeededAnalysisUUID, err)
+	}
+	if err := s.SeedCompletedGoUncovered(SeededGoUncoveredUUID); err != nil {
+		return nil, fmt.Errorf("seed %s: %w", SeededGoUncoveredUUID, err)
+	}
+	return s, nil
+}
+
 // Arm sets the scenario mode. For 429 and 422, times is the number of
 // submissions affected (default 1). Mode 401 applies to every /v1 request until
 // the server is reset or re-armed.
