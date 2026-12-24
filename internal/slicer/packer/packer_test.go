@@ -16,10 +16,12 @@ import (
 const testEnvelope = packer.DefaultEnvelopeChars
 
 type testFileWire struct {
-	Path     string `json:"path"`
-	Language string `json:"language"`
-	Role     string `json:"role"`
-	Content  string `json:"content"`
+	Path     string   `json:"path"`
+	Language string   `json:"language"`
+	Role     string   `json:"role"`
+	Content  string   `json:"content"`
+	Symbols  []string `json:"symbols,omitempty"`
+	Imports  []string `json:"imports,omitempty"`
 }
 
 type testManifestWire struct {
@@ -39,12 +41,29 @@ func jsonLen(t *testing.T, v any) int {
 
 func fileItemLen(t *testing.T, path string, role domain.FileRole, content []byte) int {
 	t.Helper()
+	return fileItemLenMeta(t, path, role, content, nil, nil)
+}
+
+// fileItemLenMeta mirrors the wire item including the optional, already
+// normalized symbols and imports the packer sends with the file.
+func fileItemLenMeta(t *testing.T, path string, role domain.FileRole, content []byte, symbols, imports []string) int {
+	t.Helper()
 	return jsonLen(t, testFileWire{
 		Path:     path,
 		Language: "typescript",
 		Role:     string(role),
 		Content:  string(content),
+		Symbols:  symbols,
+		Imports:  imports,
 	})
+}
+
+// metaItemLen returns the serialized length of a file item as the packer emits
+// it for meta: symbols and imports are normalized by the domain before costing.
+func metaItemLen(t *testing.T, path string, role domain.FileRole, content []byte, meta domain.FileMetadata) int {
+	t.Helper()
+	sym, imp := domain.NormalizeBatchMetadata(meta.Symbols, meta.InternalImportHints)
+	return fileItemLenMeta(t, path, role, content, sym, imp)
 }
 
 func manifestItemLen(t *testing.T, m domain.ManifestFile) int {
@@ -63,7 +82,7 @@ func batchCost(t *testing.T, b domain.AnalysisBatch) int {
 		if i > 0 {
 			total++
 		}
-		total += fileItemLen(t, f.Path, f.Role, f.Content)
+		total += fileItemLenMeta(t, f.Path, f.Role, f.Content, f.Symbols, f.Imports)
 	}
 	for i, m := range b.Manifests {
 		if i > 0 {
@@ -130,7 +149,7 @@ func TestPackBatchesRespectsBudget(t *testing.T) {
 	}
 }
 
-func TestPackBatchesTruncatesOversizedFileInsteadOfDiscarding(t *testing.T) {
+func TestPackBatchesTruncatesOversizedSourceFile(t *testing.T) {
 	huge := src("src/huge.ts", 10000)
 	small := src("src/small.ts", 100)
 	files := []domain.SourceFile{huge, small}
@@ -142,7 +161,7 @@ func TestPackBatchesTruncatesOversizedFileInsteadOfDiscarding(t *testing.T) {
 		t.Fatalf("PackBatches: %v", err)
 	}
 	if len(plan.Skipped) != 0 {
-		t.Fatalf("Skipped=%+v, want none: oversized file must be truncated, not discarded", plan.Skipped)
+		t.Fatalf("Skipped=%+v, want none: an oversized source file must be truncated, not discarded", plan.Skipped)
 	}
 	if plan.TotalFiles != 2 {
 		t.Errorf("TotalFiles=%d, want 2", plan.TotalFiles)
@@ -169,6 +188,33 @@ func TestPackBatchesTruncatesOversizedFileInsteadOfDiscarding(t *testing.T) {
 	}
 }
 
+func TestPackBatchesSkipsOversizedInfraFileWithoutTruncation(t *testing.T) {
+	huge := src("deploy/Dockerfile", 10000)
+	huge.Language = "dockerfile"
+	files := []domain.SourceFile{huge}
+	metas := map[string]domain.FileMetadata{"deploy/Dockerfile": {Role: domain.RoleConfig}}
+	g := buildGraph(t, files, metas)
+
+	const budget = 5000
+	plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{MaxPayloadChars: budget})
+	if err != nil {
+		t.Fatalf("PackBatches: %v", err)
+	}
+	if len(plan.Skipped) != 1 || plan.Skipped[0].Path != "deploy/Dockerfile" || plan.Skipped[0].Reason != domain.SkipReasonBatchBudget {
+		t.Fatalf("Skipped=%+v, want deploy/Dockerfile with %q", plan.Skipped, domain.SkipReasonBatchBudget)
+	}
+	if plan.TotalFiles != 0 {
+		t.Errorf("TotalFiles=%d, want 0: infrastructure is never truncated", plan.TotalFiles)
+	}
+	for _, b := range plan.Batches {
+		for _, f := range b.Files {
+			if f.Path == "deploy/Dockerfile" {
+				t.Fatalf("oversized infra file was placed in a batch (len=%d)", len(f.Content))
+			}
+		}
+	}
+}
+
 func TestPackBatchesKeepsEntrypointWithService(t *testing.T) {
 	files := []domain.SourceFile{
 		src("src/entry.ts", 200),
@@ -189,9 +235,9 @@ func TestPackBatchesKeepsEntrypointWithService(t *testing.T) {
 
 	// Budget fits the whole cohesive chain but not the unrelated file as well.
 	budget := testEnvelope +
-		fileItemLen(t, "src/entry.ts", domain.RoleEntrypoint, files[0].Content) +
-		fileItemLen(t, "src/svc.ts", domain.RoleService, files[1].Content) +
-		fileItemLen(t, "src/repo.ts", domain.RoleRepository, files[2].Content) + 2
+		metaItemLen(t, "src/entry.ts", domain.RoleEntrypoint, files[0].Content, metas["src/entry.ts"]) +
+		metaItemLen(t, "src/svc.ts", domain.RoleService, files[1].Content, metas["src/svc.ts"]) +
+		metaItemLen(t, "src/repo.ts", domain.RoleRepository, files[2].Content, metas["src/repo.ts"]) + 2
 	plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{MaxPayloadChars: budget})
 	if err != nil {
 		t.Fatalf("PackBatches: %v", err)
@@ -641,7 +687,7 @@ func TestPackBatchesPreservesChainWithoutSharedContextExplosion(t *testing.T) {
 		"src/helper.ts":     {Role: domain.RoleShared},
 	}
 	g := buildGraph(t, files, metas)
-	item := fileItemLen(t, "src/controller.ts", domain.RoleEntrypoint, files[0].Content)
+	item := metaItemLen(t, "src/controller.ts", domain.RoleEntrypoint, files[0].Content, metas["src/controller.ts"])
 	budget := testEnvelope + 4*item + 3 + 10
 
 	plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{MaxPayloadChars: budget})
@@ -713,7 +759,7 @@ func TestPackBatchesReusesSharedHelperAsDirectContext(t *testing.T) {
 		"src/shared.ts": {Role: domain.RoleShared},
 	}
 	g := buildGraph(t, files, metas)
-	item := fileItemLen(t, "src/c1.ts", domain.RoleEntrypoint, files[0].Content)
+	item := metaItemLen(t, "src/c1.ts", domain.RoleEntrypoint, files[0].Content, metas["src/c1.ts"])
 	budget := testEnvelope + 4*item + 3 + 20
 
 	plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{MaxPayloadChars: budget})

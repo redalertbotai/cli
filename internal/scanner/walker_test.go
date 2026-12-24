@@ -258,7 +258,7 @@ func TestInspectFileSkipsGitPaths(t *testing.T) {
 	for _, p := range []string{".git/index", "a/.git/config", "a/.git/objects/x"} {
 		var result domain.ScanResult
 		probe := noStatFile{t: t}
-		if err := inspectFile(fsys, p, matcher, MaxFileSizeBytes, &result, probe.stat); err != nil {
+		if err := inspectFile(fsys, p, matcher, MaxFileSizeBytes, false, &result, probe.stat); err != nil {
 			t.Fatalf("inspectFile(%s): %v", p, err)
 		}
 		if len(result.Files)+len(result.Manifests)+len(result.Skipped) != 0 {

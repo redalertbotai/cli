@@ -54,11 +54,12 @@ func TestSliceRespectsBudgetAndIsDeterministic(t *testing.T) {
 	}
 }
 
-func TestSliceTruncatesOversizedFilesWithWarning(t *testing.T) {
+func TestSliceTruncatesOversizedSourceFilesWithWarning(t *testing.T) {
 	res, root := scanFixture(t, "go")
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	plan, err := Slice(context.Background(), res, PackOptions{MaxPayloadChars: 700, Root: root, Logger: logger})
+	const budget = 700
+	plan, err := Slice(context.Background(), res, PackOptions{MaxPayloadChars: budget, Root: root, Logger: logger})
 	if err != nil {
 		t.Fatalf("slice: %v", err)
 	}
@@ -66,8 +67,8 @@ func TestSliceTruncatesOversizedFilesWithWarning(t *testing.T) {
 		t.Fatalf("missing truncation warning in logs: %s", buf.String())
 	}
 	for _, b := range plan.Batches {
-		if b.TotalChars > 700 {
-			t.Fatalf("batch %d exceeds budget: %d > 700", b.Index, b.TotalChars)
+		if b.TotalChars > budget {
+			t.Fatalf("batch %d exceeds budget: %d > %d", b.Index, b.TotalChars, budget)
 		}
 	}
 	for _, s := range plan.Skipped {

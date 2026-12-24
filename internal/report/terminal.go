@@ -68,9 +68,9 @@ func (t terminalRenderer) Render(w io.Writer, r domain.ConsolidatedReport) error
 
 	writeHeader(&b, r, t.opts.Version, t.text)
 	writeSummary(&b, r.Summary, on, t.text)
-	writeDependencies(&b, r.Dependencies, on, t.text)
+	writeDependencies(&b, r, on, t.text)
 	writeFindings(&b, r.Findings, on, t.text)
-	writeCoverage(&b, r.Coverage, r.Errors, t.text)
+	writeCoverage(&b, r.Coverage, r.Errors, r.AnalysisCoverage, t.text)
 
 	if _, err := io.WriteString(w, b.String()); err != nil {
 		return fmt.Errorf("write terminal report: %w", err)
@@ -136,10 +136,11 @@ func writeSummary(b *strings.Builder, s domain.ReportSummary, on bool, text *rep
 	fmt.Fprintf(b, "%s: %s\n\n", text.terminalHighest, colorize(s.HighestSeverity, s.HighestSeverity.String(), on))
 }
 
-func writeDependencies(b *strings.Builder, deps []domain.DependencyVulnerability, on bool, text *reportCatalog) {
+func writeDependencies(b *strings.Builder, r domain.ConsolidatedReport, on bool, text *reportCatalog) {
+	deps := r.Dependencies
 	fmt.Fprintf(b, "%s: %d\n", text.terminalDeps, len(deps))
 	if len(deps) == 0 {
-		b.WriteString(text.terminalNoDeps + "\n\n")
+		b.WriteString(terminalSCAEmptyMessage(r.AnalysisCoverage, text) + "\n\n")
 		return
 	}
 	for _, d := range deps {
@@ -156,8 +157,25 @@ func writeDependencies(b *strings.Builder, deps []domain.DependencyVulnerability
 			terminalSafe(d.CveID),
 			terminalSafe(d.Manifest),
 		)
+		if eco := terminalSafe(d.Ecosystem); eco != "" {
+			fmt.Fprintf(b, "           ecosystem: %s\n", eco)
+		}
+		if desc := strings.TrimSpace(terminalSafe(d.Description)); desc != "" {
+			for _, line := range strings.Split(desc, "\n") {
+				fmt.Fprintf(b, "           %s\n", strings.TrimRight(line, " \t\r"))
+			}
+		}
 	}
 	b.WriteString("\n")
+}
+
+// terminalSCAEmptyMessage mirrors scaEmptyMessage for the terminal output,
+// using terminal-safe values.
+func terminalSCAEmptyMessage(c *domain.AnalysisCoverage, text *reportCatalog) string {
+	if c == nil {
+		return text.terminalNoDeps
+	}
+	return "  " + scaCoverageMessage(c.Sca, text, terminalSafe)
 }
 
 func writeFindings(b *strings.Builder, findings []domain.Finding, on bool, text *reportCatalog) {
@@ -212,7 +230,7 @@ func writeBlock(b *strings.Builder, label, text string) {
 	}
 }
 
-func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure, text *reportCatalog) {
+func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure, ac *domain.AnalysisCoverage, text *reportCatalog) {
 	b.WriteString(text.terminalCoverage + "\n")
 	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalFiles, c.FilesScanned)
 	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalManifests, c.ManifestsScanned)
@@ -222,13 +240,10 @@ func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFai
 		fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalSkipped, 0)
 	} else {
 		fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalSkipped, len(c.Skipped))
-		for _, group := range groupSkipped(c.Skipped) {
-			fmt.Fprintf(b, "    %s:\n", terminalSafe(group.reason))
-			for _, p := range group.paths {
-				fmt.Fprintf(b, "      - %s\n", terminalSafe(p))
-			}
-		}
+		writeTerminalSkippedGroups(b, c.Skipped, text)
 	}
+
+	writeTerminalNotEvaluated(b, c.NotEvaluated, text)
 
 	if len(errs) > 0 {
 		fmt.Fprintf(b, "  %s\n", text.terminalFailures)
@@ -236,6 +251,84 @@ func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFai
 			fmt.Fprintf(b, "    - %s %d [%s]: %s\n", text.terminalBatchPrefix, e.BatchIndex, terminalSafe(e.Code), terminalSafe(e.Message))
 		}
 	}
+
+	if ac != nil {
+		writeTerminalAnalysisCoverage(b, ac, text)
+	}
+}
+
+// writeTerminalSkippedGroups lists files grouped by reason, capped per reason
+// at skippedReasonCap paths followed by an "... and N more" line.
+func writeTerminalSkippedGroups(b *strings.Builder, files []domain.SkippedFile, text *reportCatalog) {
+	for _, group := range groupSkipped(files) {
+		shown, more := capPaths(group.paths)
+		fmt.Fprintf(b, "    %s:\n", terminalSafe(group.reason))
+		for _, p := range shown {
+			fmt.Fprintf(b, "      - %s\n", terminalSafe(p))
+		}
+		if more > 0 {
+			fmt.Fprintf(b, "      %s\n", fmt.Sprintf(text.skippedMoreFmt, more))
+		}
+	}
+}
+
+// writeTerminalNotEvaluated renders infrastructure paths left unevaluated.
+func writeTerminalNotEvaluated(b *strings.Builder, notEvaluated []domain.SkippedFile, text *reportCatalog) {
+	if len(notEvaluated) == 0 {
+		fmt.Fprintf(b, "  %s: %s\n", text.coverageNotEvaluatedTitle, text.coverageNone)
+		return
+	}
+	fmt.Fprintf(b, "  %s: %d\n", text.coverageNotEvaluatedTitle, len(notEvaluated))
+	writeTerminalSkippedGroups(b, notEvaluated, text)
+}
+
+// writeTerminalAnalysisCoverage renders knowledge, SCA and diagnostics counters.
+// Only counts and states are written, never content.
+func writeTerminalAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCoverage, text *reportCatalog) {
+	w := text.terminalCoverageWidth
+	k := ac.Knowledge
+	fmt.Fprintf(b, "  %s\n", text.coverageKnowledgeTitle)
+	fmt.Fprintf(b, "    %-*s%t\n", w, text.coverageKnowledgeEnabled+":", k.Enabled)
+	fmt.Fprintf(b, "    %-*s%t\n", w, text.coverageKnowledgeDegraded+":", k.Degraded)
+	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageKnowledgeQueries+":", k.Queries)
+	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageKnowledgeChunks+":", k.Chunks)
+	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageKnowledgeSurface+":", terminalList(k.SurfaceCategories, text))
+	fmt.Fprintf(b, "    %s: %d / %d / %s\n", text.coverageKnowledgeChecklists,
+		k.Checklists.Contexts, k.Checklists.StackItems, terminalList(k.Checklists.StackIDs, text))
+
+	s := ac.Sca
+	fmt.Fprintf(b, "  %s\n", text.coverageScaTitle)
+	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaStatus+":", terminalSafe(s.Status))
+	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaAdvisoryDB+":", terminalSafe(advisoryTimestamp(s.AdvisoryDBIngestedAt, text)))
+	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageScaManifests+":", s.Manifests)
+	fmt.Fprintf(b, "    %-*s%d / %d\n", w, text.coverageScaExtracted+":", s.DependenciesExtracted, s.DependenciesQueried)
+	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaCovered+":", terminalList(s.CoveredEcosystems, text))
+	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaObserved+":", terminalList(s.ObservedEcosystems, text))
+	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaUncovered+":", terminalList(s.UncoveredEcosystems, text))
+
+	d := ac.Diagnostics
+	if d.CandidatesDropped > 0 || d.LineRangesAdjusted > 0 {
+		fmt.Fprintf(b, "  %s\n", text.coverageDiagnosticsTitle)
+		if d.CandidatesDropped > 0 {
+			fmt.Fprintf(b, "    %s\n", fmt.Sprintf(text.coverageDroppedWarnFmt, d.CandidatesDropped))
+		}
+		if d.LineRangesAdjusted > 0 {
+			fmt.Fprintf(b, "    %s\n", fmt.Sprintf(text.coverageRangeWarnFmt, d.LineRangesAdjusted))
+		}
+	}
+}
+
+// terminalList joins sorted, terminal-safe values with ", " or the none label.
+func terminalList(in []string, text *reportCatalog) string {
+	list := sortedUniqueNonEmpty(in)
+	if len(list) == 0 {
+		return text.coverageNone
+	}
+	safe := make([]string, 0, len(list))
+	for _, v := range list {
+		safe = append(safe, terminalSafe(v))
+	}
+	return strings.Join(safe, ", ")
 }
 
 // batchCoverageSummary renders completed/failed counts and, when failures are

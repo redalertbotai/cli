@@ -20,7 +20,8 @@ const (
 	defaultConcurrency           = 3
 	defaultMaxRetries            = 3
 	defaultMaxRetryWait          = 60 * time.Second
-	defaultPollTimeout           = 305 * time.Second
+	defaultPollTimeout           = 360 * time.Second
+	defaultMaxRateWait           = 5 * time.Minute
 	defaultHTTPTimeout           = 120 * time.Second
 	defaultResponseHeaderTimeout = 30 * time.Second
 	defaultUserAgent             = "red-alert-bot-cli"
@@ -36,7 +37,8 @@ type HTTPDoer interface {
 }
 
 // Options configures a Client. Zero values select the defaults from the tech
-// spec: Concurrency 3, MaxRetries 3, MaxRetryWait 60s, PollTimeout 305s. A
+// spec: Concurrency 3, MaxRetries 3, MaxRetryWait 60s, PollTimeout 360s,
+// MaxRateWait 5m. A
 // zero or negative MaxRetries also selects the default; retries are never
 // disabled through this field.
 //
@@ -44,12 +46,17 @@ type HTTPDoer interface {
 // least 1024 bytes are gzip-compressed in memory. Setting it to true always
 // sends the plain JSON body.
 type Options struct {
-	HTTPDoer           HTTPDoer
-	Clock              domain.Clock
-	Sleeper            domain.Sleeper
-	MaxRetries         int
-	MaxRetryWait       time.Duration
-	PollTimeout        time.Duration
+	HTTPDoer     HTTPDoer
+	Clock        domain.Clock
+	Sleeper      domain.Sleeper
+	MaxRetries   int
+	MaxRetryWait time.Duration
+	// PollTimeout bounds each polling phase (queue and processing) separately.
+	// Zero or negative selects 360s.
+	PollTimeout time.Duration
+	// MaxRateWait bounds the cumulative rate-limit (HTTP 429) wait per batch
+	// submission and per ingress-limits call. Zero or negative selects 5m.
+	MaxRateWait        time.Duration
 	Concurrency        int
 	DisableCompression bool
 }
@@ -147,6 +154,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.PollTimeout <= 0 {
 		o.PollTimeout = defaultPollTimeout
+	}
+	if o.MaxRateWait <= 0 {
+		o.MaxRateWait = defaultMaxRateWait
 	}
 	if o.Clock == nil {
 		o.Clock = realClock{}

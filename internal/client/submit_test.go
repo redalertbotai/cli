@@ -353,9 +353,6 @@ func TestSubmitRetryableStatuses(t *testing.T) {
 		retryAfter string
 		wantWait   time.Duration
 	}{
-		{"429 with seconds", http.StatusTooManyRequests, "7", 7 * time.Second},
-		{"429 without header", http.StatusTooManyRequests, "", 0},
-		{"429 with invalid header", http.StatusTooManyRequests, "soon", 0},
 		{"500 server error", http.StatusInternalServerError, "", 0},
 		{"503 unavailable", http.StatusServiceUnavailable, "", 0},
 		{"503 with Retry-After seconds", http.StatusServiceUnavailable, "3", 3 * time.Second},
@@ -380,6 +377,41 @@ func TestSubmitRetryableStatuses(t *testing.T) {
 			}
 			if wait != tt.wantWait {
 				t.Fatalf("Retry-After = %v, want %v", wait, tt.wantWait)
+			}
+		})
+	}
+}
+
+func TestSubmitRateLimitIsNotRetryableInDoWithRetry(t *testing.T) {
+	tests := []struct {
+		name       string
+		retryAfter string
+		wantWait   time.Duration
+	}{
+		{"429 with seconds", "7", 7 * time.Second},
+		{"429 without header", "", 0},
+		{"429 with invalid header", "soon", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.retryAfter != "" {
+					w.Header().Set("Retry-After", tt.retryAfter)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+			}))
+			defer srv.Close()
+
+			_, err := newSubmitTestClient(t, srv).Submit(context.Background(), testBatch(), testMeta())
+			var rl *rateLimitError
+			if !errors.As(err, &rl) {
+				t.Fatalf("429 must map to rateLimitError, got %v", err)
+			}
+			if retry, _ := isRetryable(err); retry {
+				t.Fatal("429 must not be retryable by doWithRetry")
+			}
+			if rl.wait != tt.wantWait {
+				t.Fatalf("wait = %v, want %v", rl.wait, tt.wantWait)
 			}
 		})
 	}
@@ -520,7 +552,7 @@ func TestSubmitRetryReusesCompressedBody(t *testing.T) {
 		encodings = append(encodings, r.Header.Get("Content-Encoding"))
 		if n == 1 {
 			w.Header().Set("Retry-After", "1")
-			w.WriteHeader(http.StatusTooManyRequests)
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		writeAccepted(w, "")

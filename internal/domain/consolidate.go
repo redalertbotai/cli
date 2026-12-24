@@ -38,6 +38,8 @@ type ConsolidatedReport struct {
 	Dependencies []DependencyVulnerability
 	Coverage     Coverage
 	Errors       []BatchFailure
+	// AnalysisCoverage is the merged engine coverage, nil when no batch reported it.
+	AnalysisCoverage *AnalysisCoverage
 }
 
 // Consolidate deduplicates findings and SCA dependencies across batches,
@@ -82,6 +84,7 @@ func Consolidate(raw RawAnalysisResult, meta ReportMetadata) ConsolidatedReport 
 	})
 
 	coverage := raw.Coverage
+	coverage.NotEvaluated = sortedSkipped(raw.Coverage.NotEvaluated)
 	// Keep partial-run coverage consistent with the recorded batch failures.
 	if coverage.FailedBatches < len(errs) {
 		coverage.FailedBatches = len(errs)
@@ -91,13 +94,26 @@ func Consolidate(raw RawAnalysisResult, meta ReportMetadata) ConsolidatedReport 
 	}
 
 	return ConsolidatedReport{
-		Metadata:     meta,
-		Summary:      summarize(findings, deps),
-		Findings:     findings,
-		Dependencies: deps,
-		Coverage:     coverage,
-		Errors:       errs,
+		Metadata:         meta,
+		Summary:          summarize(findings, deps),
+		Findings:         findings,
+		Dependencies:     deps,
+		Coverage:         coverage,
+		Errors:           errs,
+		AnalysisCoverage: raw.AnalysisCoverage,
 	}
+}
+
+// sortedSkipped returns a sorted copy of in by Path (stable), or nil for an empty input.
+// The input slice is never mutated.
+func sortedSkipped(in []SkippedFile) []SkippedFile {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]SkippedFile, len(in))
+	copy(out, in)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
 }
 
 // dedupFindings collapses findings sharing a fingerprint. The most complete
@@ -170,7 +186,7 @@ func dependencyKey(d DependencyVulnerability) string {
 }
 
 func dependencyCompleteness(d DependencyVulnerability) int {
-	return len(d.Summary) + len(d.FixedVersion)
+	return len(d.Description) + len(d.FixedVersion) + len(d.Ecosystem)
 }
 
 func summarize(findings []Finding, deps []DependencyVulnerability) ReportSummary {

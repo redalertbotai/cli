@@ -239,15 +239,18 @@ func sortedRules(rules map[string]sarifRule) []sarifRule {
 	return out
 }
 
-// findingMessage builds message.text from the title, technical description and
-// remediation. It falls back to a generic label so the text is never empty.
+// findingMessage builds message.text from the title, technical description,
+// impact and remediation. It falls back to a generic label so the text is never empty.
 func findingMessage(f domain.Finding) string {
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 4)
 	if t := strings.TrimSpace(f.Title); t != "" {
 		parts = append(parts, t)
 	}
 	if d := strings.TrimSpace(f.Description); d != "" {
 		parts = append(parts, d)
+	}
+	if imp := strings.TrimSpace(f.Impact); imp != "" {
+		parts = append(parts, "Impact: "+imp)
 	}
 	if rec := strings.TrimSpace(f.Recommendation); rec != "" {
 		parts = append(parts, "Remediation: "+rec)
@@ -258,11 +261,15 @@ func findingMessage(f domain.Finding) string {
 	return strings.Join(parts, "\n")
 }
 
-// dependencyMessage builds message.text for an SCA entry.
+// dependencyMessage builds message.text for an SCA entry: package, ecosystem,
+// advisory description and the fixed version when one exists.
 func dependencyMessage(d domain.DependencyVulnerability) string {
 	text := fmt.Sprintf("%s@%s is affected by %s", d.PackageName, d.InstalledVersion, d.CveID)
-	if s := strings.TrimSpace(d.Summary); s != "" {
-		text += ": " + s
+	if eco := strings.TrimSpace(d.Ecosystem); eco != "" {
+		text += " (ecosystem: " + eco + ")"
+	}
+	if desc := strings.TrimSpace(d.Description); desc != "" {
+		text += ": " + desc
 	}
 	if fixed := strings.TrimSpace(d.FixedVersion); fixed != "" {
 		text += ". Upgrade to " + fixed

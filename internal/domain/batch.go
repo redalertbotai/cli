@@ -1,5 +1,20 @@
 package domain
 
+import (
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
+
+// Caps applied to per-file AST metadata sent to the engine. Items above the
+// caps are omitted (never truncated mid-identifier). Lengths are counted in runes.
+const (
+	MaxBatchSymbols   = 20
+	MaxBatchImports   = 40
+	MaxBatchSymbolLen = 64
+	MaxBatchImportLen = 256
+)
+
 // FileRole classifies a source file inside the analysis graph.
 // Values are canonical snake_case identifiers used in reports and dry-run output.
 type FileRole string
@@ -61,6 +76,54 @@ type BatchFile struct {
 	Role      FileRole
 	Content   []byte
 	SizeBytes int64
+	// Symbols and Imports are normalized AST metadata (see NormalizeBatchMetadata).
+	// They are advisory hints, not trusted input, and must never be logged.
+	Symbols []string
+	Imports []string
+}
+
+// NormalizeBatchMetadata sanitizes AST symbols and imports before they are sent
+// to the engine. Each list is trimmed, stripped of empty values and values with
+// control characters, de-duplicated, and sorted lexically. Items longer than the
+// per-item rune cap are omitted, and only the first MaxBatchSymbols/MaxBatchImports
+// items are kept. Items are never truncated. An empty result is returned as nil
+// so the field stays omitted from JSON.
+func NormalizeBatchMetadata(symbols, imports []string) (normSymbols, normImports []string) {
+	normSymbols = normalizeMetadataList(symbols, MaxBatchSymbols, MaxBatchSymbolLen)
+	normImports = normalizeMetadataList(imports, MaxBatchImports, MaxBatchImportLen)
+	return normSymbols, normImports
+}
+
+func normalizeMetadataList(in []string, maxItems, maxRunes int) []string {
+	seen := make(map[string]struct{}, len(in))
+	kept := make([]string, 0, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" || hasControlRune(v) {
+			continue
+		}
+		if utf8.RuneCountInString(v) > maxRunes {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		kept = append(kept, v)
+	}
+	sort.Strings(kept)
+	if len(kept) > maxItems {
+		kept = kept[:maxItems]
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return kept
+}
+
+// hasControlRune reports whether s contains any rune SanitizeControl would drop.
+func hasControlRune(s string) bool {
+	return SanitizeControl(s) != s
 }
 
 // AnalysisBatch is one payload candidate for POST /v1/cli/analyses.

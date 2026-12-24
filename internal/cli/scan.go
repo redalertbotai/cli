@@ -42,6 +42,8 @@ const (
 	flagPollTimeout     = "poll-timeout"
 	flagYes             = "yes"
 	flagNoCompression   = "no-compression"
+	flagIncludeInfra    = "include-infra"
+	flagMaxRateWait     = "max-rate-wait"
 )
 
 const (
@@ -54,7 +56,8 @@ const (
 	defaultConcurrency           = 3
 	minConcurrency               = 1
 	maxConcurrency               = 10
-	defaultPollTimeout           = 305 * time.Second
+	defaultPollTimeout           = 360 * time.Second
+	defaultMaxRateWait           = 5 * time.Minute
 	formatTerminal               = "terminal"
 	formatMarkdown               = "markdown"
 	formatJSON                   = "json"
@@ -148,6 +151,8 @@ type scanFlags struct {
 	concurrency        int
 	concurrencySet     bool
 	pollTimeout        time.Duration
+	maxRateWait        time.Duration
+	includeInfra       bool
 	yes                bool
 	noCompression      bool
 }
@@ -176,7 +181,13 @@ of batches, the scan aborts before any batch is submitted. Batch payloads of
 uncompressed JSON.
 
 Plans with more than 5 batches ask for confirmation on an interactive terminal;
-use --yes to skip the prompt. The command exits with code 2 when findings meet
+use --yes to skip the prompt. Curated infrastructure files (CI workflows, Dockerfiles, compose files,
+goreleaser config and scripts/*.sh|ps1) are not sent by default; they are
+listed as not evaluated in the coverage. Use --include-infra to analyze them.
+--max-rate-wait bounds the total wait for each batch when the API answers
+HTTP 429; a wait that would exceed it fails that batch.
+
+The command exits with code 2 when findings meet
 or exceed --fail-on.
 
 BYOK flags (--llm-base-url, --llm-api-key, --llm-model) must be set together.
@@ -184,6 +195,8 @@ The API key is kept in memory for the invocation and is never persisted.`,
 		Example: `  redalert scan --dry-run
   redalert scan --fail-on high --concurrency 5
   redalert scan --diff origin/main --yes
+  redalert scan --include-infra --dry-run
+  redalert scan --max-rate-wait 10m --yes
   redalert scan --no-compression --yes`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -216,7 +229,9 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.BoolVar(&f.dryRun, flagDryRun, false, "print the offline inventory without any network request")
 	flags.BoolVar(&f.noColor, flagNoColor, false, "disable ANSI colors in terminal reports")
 	flags.IntVar(&f.concurrency, flagConcurrency, defaultConcurrency, "analysis batches submitted in parallel, from 1 to 10")
-	flags.DurationVar(&f.pollTimeout, flagPollTimeout, defaultPollTimeout, "maximum wait for each batch analysis to reach a terminal state")
+	flags.DurationVar(&f.pollTimeout, flagPollTimeout, defaultPollTimeout, "maximum wait per polling phase (queue and processing) for each batch analysis")
+	flags.DurationVar(&f.maxRateWait, flagMaxRateWait, defaultMaxRateWait, "maximum total wait per batch for HTTP 429 rate-limit responses; must be positive")
+	flags.BoolVar(&f.includeInfra, flagIncludeInfra, false, "analyze curated infrastructure files (CI workflows, Dockerfiles, compose, goreleaser, scripts); without it they are listed as not evaluated")
 	flags.BoolVarP(&f.yes, flagYes, "y", false, "submit without the confirmation prompt when the plan has more than 5 batches")
 	flags.BoolVar(&f.noCompression, flagNoCompression, false, "send analysis batches as plain JSON without gzip Content-Encoding (troubleshooting and staging smokes)")
 
@@ -273,9 +288,10 @@ func runScan(cmd *cobra.Command, deps scanDeps, f scanFlags) error {
 // runDryScan prints the offline batch plan without any network request.
 func runDryScan(cmd *cobra.Command, f scanFlags, scope domain.ScanScope, baseRef string) error {
 	result, err := scanner.Scan(cmd.Context(), scanner.ScanOptions{
-		Root:    f.path,
-		Scope:   scope,
-		BaseRef: baseRef,
+		Root:         f.path,
+		Scope:        scope,
+		BaseRef:      baseRef,
+		IncludeInfra: f.includeInfra,
 	})
 	if err != nil {
 		return fmt.Errorf("scan workspace: %w", err)
@@ -291,6 +307,8 @@ func runDryScan(cmd *cobra.Command, f scanFlags, scope domain.ScanScope, baseRef
 		return fmt.Errorf("slice workspace: %w", err)
 	}
 	logger.Debug("dry-run batch plan computed",
+		"include_infra", f.includeInfra,
+		"not_evaluated_count", len(result.NotEvaluated),
 		"batches", len(plan.Batches),
 		"skipped", len(plan.Skipped),
 		"chars", plan.TotalChars,
@@ -315,6 +333,7 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	c := deps.newClient(endpoint, resolved.APIKey, "red-alert-bot-cli/"+Version, client.Options{
 		Concurrency:        f.concurrency,
 		PollTimeout:        f.pollTimeout,
+		MaxRateWait:        f.maxRateWait,
 		DisableCompression: f.noCompression,
 	})
 
@@ -346,9 +365,10 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	}
 
 	result, err := scanner.Scan(ctx, scanner.ScanOptions{
-		Root:    f.path,
-		Scope:   scope,
-		BaseRef: baseRef,
+		Root:         f.path,
+		Scope:        scope,
+		BaseRef:      baseRef,
+		IncludeInfra: f.includeInfra,
 	})
 	if err != nil {
 		return fmt.Errorf("scan workspace: %w", err)
@@ -387,7 +407,12 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	if !isQuiet(cmd) {
 		progress, stopProgress = startProgress(cmd.ErrOrStderr(), len(plan.Batches))
 	}
-	logger.Debug("submitting analysis batches", "batches", len(plan.Batches), "concurrency", f.concurrency)
+	logger.Debug("submitting analysis batches",
+		"batches", len(plan.Batches),
+		"concurrency", f.concurrency,
+		"include_infra", f.includeInfra,
+		"not_evaluated_count", len(result.NotEvaluated),
+	)
 	clk := deps.clockOrDefault()
 	start := clk.Now()
 	results, batchErr := c.RunBatches(ctx, plan.Batches, meta, progress)
@@ -462,14 +487,19 @@ func batchFailuresFromError(err error) []domain.BatchFailure {
 }
 
 // aggregateBatchResults flattens the completed batch results into the raw
-// analysis input consumed by domain.Consolidate. Coverage is derived separately
-// by buildCoverage; deduplication is left to the domain layer.
+// analysis input consumed by domain.Consolidate. The per-batch analysisCoverage
+// blocks are merged by domain.MergeAnalysisCoverage (nil when no batch reported
+// one). Coverage is derived separately by buildCoverage; deduplication is left
+// to the domain layer.
 func aggregateBatchResults(results []domain.BatchResult) domain.RawAnalysisResult {
 	var raw domain.RawAnalysisResult
+	coverages := make([]*domain.AnalysisCoverage, 0, len(results))
 	for _, result := range results {
 		raw.Findings = append(raw.Findings, result.Findings...)
 		raw.Dependencies = append(raw.Dependencies, result.Dependencies...)
+		coverages = append(coverages, result.AnalysisCoverage)
 	}
+	raw.AnalysisCoverage = domain.MergeAnalysisCoverage(coverages)
 	return raw
 }
 
@@ -489,7 +519,22 @@ func buildCoverage(result domain.ScanResult, plan domain.BatchPlan, results []do
 		CompletedBatches: countCompleted(results),
 		FailedBatches:    failed,
 		Skipped:          mergeSkipped(result.Skipped, plan.Skipped),
+		NotEvaluated:     sortedNotEvaluated(result.NotEvaluated),
 	}
+}
+
+// sortedNotEvaluated returns a copy of the not-evaluated entries ordered by
+// path, keeping Skipped untouched. The result is never nil so JSON renders [].
+func sortedNotEvaluated(in []domain.SkippedFile) []domain.SkippedFile {
+	out := make([]domain.SkippedFile, len(in))
+	copy(out, in)
+	slices.SortStableFunc(out, func(a, b domain.SkippedFile) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Reason, b.Reason)
+	})
+	return out
 }
 
 // countCompleted counts the batch results with a successful terminal status.
@@ -649,6 +694,9 @@ func (f scanFlags) validate() error {
 	}
 	if f.pollTimeout <= 0 {
 		return fmt.Errorf("--%s must be positive, got %s", flagPollTimeout, f.pollTimeout)
+	}
+	if f.maxRateWait <= 0 {
+		return fmt.Errorf("--%s must be positive, got %s", flagMaxRateWait, f.maxRateWait)
 	}
 	if f.diffSet && f.diff == "" {
 		return fmt.Errorf("--%s requires a base ref", flagDiff)

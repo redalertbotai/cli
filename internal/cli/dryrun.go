@@ -22,6 +22,7 @@ func renderDryRun(w io.Writer, result domain.ScanResult, plan domain.BatchPlan, 
 	fmt.Fprintf(&b, "Stacks: %s\n", formatStacks(result.Stacks))
 	writeBatches(&b, plan, maxPayloadChars)
 	writeCoverage(&b, result, plan)
+	writeNotEvaluated(&b, result.NotEvaluated)
 	writeSkipped(&b, mergeSkipped(result.Skipped, plan.Skipped))
 
 	if _, err := io.WriteString(w, domain.SanitizeControl(b.String())); err != nil {
@@ -77,6 +78,21 @@ func writeCoverage(b *strings.Builder, result domain.ScanResult, plan domain.Bat
 	}
 	fmt.Fprintf(b, "Coverage: source files %d/%d in batches; manifests %d/%d attached\n",
 		len(files), len(result.Files), len(manifests), len(result.Manifests))
+}
+
+// writeNotEvaluated lists the curated infrastructure paths that were left out
+// of the analysis by default, with their count. Only paths are printed.
+func writeNotEvaluated(b *strings.Builder, notEvaluated []domain.SkippedFile) {
+	paths := make([]string, 0, len(notEvaluated))
+	for _, entry := range notEvaluated {
+		paths = append(paths, entry.Path)
+	}
+	sort.Strings(paths)
+
+	fmt.Fprintf(b, "Not evaluated (infrastructure, use --include-infra to analyze): %d\n", len(paths))
+	for _, p := range paths {
+		fmt.Fprintf(b, "    %s\n", p)
+	}
 }
 
 // mergeSkipped combines scanner and slicer skip entries, removing duplicates

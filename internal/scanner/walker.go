@@ -28,6 +28,10 @@ type ScanOptions struct {
 	// MaxFileBytes is the largest analyzable file size. Zero selects
 	// MaxFileSizeBytes.
 	MaxFileBytes int64
+	// IncludeInfra analyzes the curated infrastructure files (see InfraLanguage)
+	// as source files. When false they are recorded in ScanResult.NotEvaluated
+	// without their content being read.
+	IncludeInfra bool
 }
 
 // Scan returns the deterministic inventory of source files, dependency
@@ -60,9 +64,9 @@ func Scan(ctx context.Context, opts ScanOptions) (domain.ScanResult, error) {
 	root := filepath.Clean(opts.Root)
 
 	if opts.Scope == domain.ScopeFull {
-		return walkWithRoot(ctx, os.DirFS(root), root, opts.MaxFileBytes)
+		return walkWithRoot(ctx, os.DirFS(root), root, opts.MaxFileBytes, opts.IncludeInfra)
 	}
-	return scanChanged(ctx, NewGitCLI(), root, domain.GitOpts{Scope: opts.Scope, BaseRef: opts.BaseRef}, opts.MaxFileBytes)
+	return scanChanged(ctx, NewGitCLI(), root, domain.GitOpts{Scope: opts.Scope, BaseRef: opts.BaseRef}, opts.MaxFileBytes, opts.IncludeInfra)
 }
 
 // validateBaseRef rejects empty refs and refs that git would parse as options,
@@ -81,7 +85,7 @@ func validateBaseRef(ref string) error {
 // scanChanged inventories only the files reported by git for opts. Paths are
 // mapped from repository-relative to root-relative and skipped when they lie
 // outside root, so scanning a subdirectory of a repository works.
-func scanChanged(ctx context.Context, git domain.GitClient, root string, opts domain.GitOpts, maxFileBytes int64) (domain.ScanResult, error) {
+func scanChanged(ctx context.Context, git domain.GitClient, root string, opts domain.GitOpts, maxFileBytes int64, includeInfra bool) (domain.ScanResult, error) {
 	if maxFileBytes <= 0 {
 		maxFileBytes = MaxFileSizeBytes
 	}
@@ -110,7 +114,7 @@ func scanChanged(ctx context.Context, git domain.GitClient, root string, opts do
 			continue
 		}
 		statRel := rel
-		err := inspectFile(fsys, statRel, matcher, maxFileBytes, &result, func() (fs.FileInfo, bool, error) {
+		err := inspectFile(fsys, statRel, matcher, maxFileBytes, includeInfra, &result, func() (fs.FileInfo, bool, error) {
 			// Lstat so symlinks are never followed out of root.
 			info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(statRel)))
 			if errors.Is(err, fs.ErrNotExist) {
@@ -155,12 +159,12 @@ func repoPrefix(ctx context.Context, root string) (string, error) {
 // files are omitted from the result. Ignored directories are recorded once and
 // not descended into.
 func Walk(ctx context.Context, fsys fs.FS, maxFileBytes int64) (domain.ScanResult, error) {
-	return walkWithRoot(ctx, fsys, "", maxFileBytes)
+	return walkWithRoot(ctx, fsys, "", maxFileBytes, false)
 }
 
 // walkWithRoot is Walk with the workspace root path, when available, so Git
 // metadata sources such as worktree gitdir pointers can be resolved.
-func walkWithRoot(ctx context.Context, fsys fs.FS, root string, maxFileBytes int64) (domain.ScanResult, error) {
+func walkWithRoot(ctx context.Context, fsys fs.FS, root string, maxFileBytes int64, includeInfra bool) (domain.ScanResult, error) {
 	if maxFileBytes <= 0 {
 		maxFileBytes = MaxFileSizeBytes
 	}
@@ -199,7 +203,7 @@ func walkWithRoot(ctx context.Context, fsys fs.FS, root string, maxFileBytes int
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		return inspectFile(fsys, p, matcher, maxFileBytes, &result, func() (fs.FileInfo, bool, error) {
+		return inspectFile(fsys, p, matcher, maxFileBytes, includeInfra, &result, func() (fs.FileInfo, bool, error) {
 			info, err := d.Info()
 			if err != nil {
 				return nil, false, err
@@ -218,9 +222,10 @@ func walkWithRoot(ctx context.Context, fsys fs.FS, root string, maxFileBytes int
 // inspectFile applies the per-file filter pipeline to p and records the outcome
 // in result. stat is called only after the sensitive, ignore and lockfile
 // checks, and it reports whether the entry is a regular file; non-regular
-// entries are dropped silently. Callers pass slash-separated paths relative to
-// the fsys root.
-func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int64, result *domain.ScanResult, stat func() (fs.FileInfo, bool, error)) error {
+// entries are dropped silently. Curated infrastructure files are recorded in
+// NotEvaluated without a read unless includeInfra is set. Callers pass
+// slash-separated paths relative to the fsys root.
+func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int64, includeInfra bool, result *domain.ScanResult, stat func() (fs.FileInfo, bool, error)) error {
 	// Git metadata is ignored silently, before any read or classification. This
 	// also covers the diff/staged path (scanChanged), which bypasses Walk.
 	if hasGitSegment(p) {
@@ -245,12 +250,24 @@ func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int6
 		result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonOversized})
 		return nil
 	}
+	infraLang, isInfra := InfraLanguage(p)
+	if isInfra && !includeInfra {
+		// Recorded for coverage only; the content is intentionally not read.
+		result.NotEvaluated = append(result.NotEvaluated, domain.SkippedFile{Path: p, Reason: domain.SkipReasonNotEvaluated})
+		return nil
+	}
 	content, err := fs.ReadFile(fsys, p)
 	if err != nil {
 		return fmt.Errorf("scanner: read %s: %w", p, err)
 	}
 	if IsBinary(content) {
 		result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonBinary})
+		return nil
+	}
+	if isInfra {
+		result.Files = append(result.Files, domain.SourceFile{
+			Path: p, Language: infraLang, SizeBytes: info.Size(), Content: content,
+		})
 		return nil
 	}
 	if ecosystem, ok := ManifestEcosystem(p); ok {
@@ -286,5 +303,6 @@ func finalizeResult(result *domain.ScanResult) {
 	sort.Slice(result.Files, func(i, j int) bool { return result.Files[i].Path < result.Files[j].Path })
 	sort.Slice(result.Manifests, func(i, j int) bool { return result.Manifests[i].Path < result.Manifests[j].Path })
 	sort.Slice(result.Skipped, func(i, j int) bool { return result.Skipped[i].Path < result.Skipped[j].Path })
+	sort.Slice(result.NotEvaluated, func(i, j int) bool { return result.NotEvaluated[i].Path < result.NotEvaluated[j].Path })
 	result.Stacks = DetectStacks(result.Files, result.Manifests)
 }

@@ -108,3 +108,36 @@ func TestTreeSitterImportsConfinedToSlicerAST(t *testing.T) {
 		}
 	}
 }
+
+// TestCoverageFileHasNoForbiddenImports asserts explicitly that coverage.go,
+// which holds the pure analysis-coverage model, imports only pure stdlib packages.
+func TestCoverageFileHasNoForbiddenImports(t *testing.T) {
+	cfg := &packages.Config{
+		Mode:  packages.NeedName | packages.NeedImports | packages.NeedFiles | packages.NeedSyntax,
+		Tests: false,
+	}
+	pkgs, err := packages.Load(cfg, ".")
+	if err != nil {
+		t.Fatalf("load package: %v", err)
+	}
+	if len(pkgs) != 1 || len(pkgs[0].Errors) > 0 {
+		t.Fatalf("load domain package: %v", pkgs)
+	}
+	found := false
+	for _, file := range pkgs[0].Syntax {
+		name := pkgs[0].Fset.Position(file.Pos()).Filename
+		if !strings.HasSuffix(name, "coverage.go") {
+			continue
+		}
+		found = true
+		for _, imp := range file.Imports {
+			path := strings.Trim(imp.Path.Value, `"`)
+			if isForbidden(path) || isTreeSitterImport(path) {
+				t.Errorf("coverage.go must not import %q", path)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("coverage.go not found in internal/domain syntax")
+	}
+}

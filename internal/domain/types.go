@@ -30,6 +30,9 @@ const (
 	SkipReasonBinary    = "binary"
 	SkipReasonOversized = "oversized"
 	SkipReasonIgnored   = "ignored"
+	// SkipReasonNotEvaluated marks an infrastructure path that was not sent for
+	// analysis by default. It is reported in coverage, never silently dropped.
+	SkipReasonNotEvaluated = "not_evaluated"
 )
 
 // Stack identifies a detected technology stack, for example "go" or "java-spring".
@@ -65,4 +68,6 @@ type ScanResult struct {
 	Files     []SourceFile
 	Manifests []ManifestFile
 	Skipped   []SkippedFile
+	// NotEvaluated lists curated infrastructure paths left out of Files by default, ordered by Path.
+	NotEvaluated []SkippedFile
 }

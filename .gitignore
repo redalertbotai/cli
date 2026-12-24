@@ -39,3 +39,4 @@ go.work.sum
 # Built binary at repo root (not the cmd/redalert package)
 /redalert
 /redalert.exe
+reports/

@@ -106,7 +106,8 @@ func redactReport(r domain.ConsolidatedReport, redactor *domain.Redactor) domain
 		d.InstalledVersion = redact(d.InstalledVersion)
 		d.FixedVersion = redact(d.FixedVersion)
 		d.CveID = redact(d.CveID)
-		d.Summary = redact(d.Summary)
+		d.Description = redact(d.Description)
+		d.Ecosystem = redact(d.Ecosystem)
 		deps = append(deps, d)
 	}
 
@@ -117,16 +118,56 @@ func redactReport(r domain.ConsolidatedReport, redactor *domain.Redactor) domain
 		errs = append(errs, e)
 	}
 
-	skipped := make([]domain.SkippedFile, len(r.Coverage.Skipped))
-	for i, s := range r.Coverage.Skipped {
-		s.Path = redact(s.Path)
-		s.Reason = redact(s.Reason)
-		skipped[i] = s
-	}
-	r.Coverage.Skipped = skipped
+	r.Coverage.Skipped = redactSkipped(r.Coverage.Skipped, redact)
+	r.Coverage.NotEvaluated = redactSkipped(r.Coverage.NotEvaluated, redact)
+	r.AnalysisCoverage = redactAnalysisCoverage(r.AnalysisCoverage, redact)
 
 	r.Findings = findings
 	r.Dependencies = deps
 	r.Errors = errs
 	return r
+}
+
+// redactSkipped returns a fresh slice with every path and reason redacted.
+// The input slice is never mutated; nil stays nil.
+func redactSkipped(in []domain.SkippedFile, redact func(string) string) []domain.SkippedFile {
+	if in == nil {
+		return nil
+	}
+	out := make([]domain.SkippedFile, len(in))
+	for i, s := range in {
+		s.Path = redact(s.Path)
+		s.Reason = redact(s.Reason)
+		out[i] = s
+	}
+	return out
+}
+
+// redactAnalysisCoverage returns a deep copy of c with every string, list
+// entry and timestamp redacted. It never mutates c; nil stays nil.
+func redactAnalysisCoverage(c *domain.AnalysisCoverage, redact func(string) string) *domain.AnalysisCoverage {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.Knowledge.SurfaceCategories = redactStrings(c.Knowledge.SurfaceCategories, redact)
+	cp.Knowledge.Checklists.StackIDs = redactStrings(c.Knowledge.Checklists.StackIDs, redact)
+	cp.Sca.Status = redact(c.Sca.Status)
+	cp.Sca.AdvisoryDBIngestedAt = redact(c.Sca.AdvisoryDBIngestedAt)
+	cp.Sca.CoveredEcosystems = redactStrings(c.Sca.CoveredEcosystems, redact)
+	cp.Sca.ObservedEcosystems = redactStrings(c.Sca.ObservedEcosystems, redact)
+	cp.Sca.UncoveredEcosystems = redactStrings(c.Sca.UncoveredEcosystems, redact)
+	return &cp
+}
+
+// redactStrings returns a fresh slice with every element redacted; nil stays nil.
+func redactStrings(in []string, redact func(string) string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = redact(s)
+	}
+	return out
 }

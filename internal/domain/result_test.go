@@ -88,3 +88,26 @@ func TestGitClientBestEffortMetadataReturnsEmptyStrings(t *testing.T) {
 		t.Fatal("best-effort metadata should be empty for a non-repository fake")
 	}
 }
+
+func TestAnalysisCoverageFieldsAreCarriedByResults(t *testing.T) {
+	cov := &AnalysisCoverage{Sca: ScaCoverage{Status: ScaStatusOK, UncoveredEcosystems: []string{"go"}}}
+	br := BatchResult{BatchIndex: 1, AnalysisCoverage: cov}
+	raw := RawAnalysisResult{AnalysisCoverage: cov}
+	if br.AnalysisCoverage != cov || raw.AnalysisCoverage != cov {
+		t.Fatal("coverage pointers must be carried by BatchResult and RawAnalysisResult")
+	}
+}
+
+func TestDependencyVulnerabilityCarriesDescriptionAndEcosystem(t *testing.T) {
+	d := DependencyVulnerability{Description: "remote code execution", Ecosystem: "maven"}
+	if d.Description == "" || d.Ecosystem != "maven" {
+		t.Fatalf("unexpected dependency: %+v", d)
+	}
+}
+
+func TestCoverageNotEvaluatedZeroValueIsEmpty(t *testing.T) {
+	var c Coverage
+	if len(c.NotEvaluated) != 0 {
+		t.Fatalf("zero Coverage.NotEvaluated = %v, want empty", c.NotEvaluated)
+	}
+}

@@ -39,10 +39,12 @@ type analysisRequestWire struct {
 // fileWire is one source file of the request. Content is the file text as a
 // JSON string, matching the backend DTO.
 type fileWire struct {
-	Path     string `json:"path"`
-	Language string `json:"language"`
-	Role     string `json:"role"`
-	Content  string `json:"content"`
+	Path     string   `json:"path"`
+	Language string   `json:"language"`
+	Role     string   `json:"role"`
+	Content  string   `json:"content"`
+	Symbols  []string `json:"symbols,omitempty"`
+	Imports  []string `json:"imports,omitempty"`
 }
 
 // manifestWire is one dependency manifest of the request.
@@ -100,6 +102,8 @@ func requestFrom(batch domain.AnalysisBatch, meta RequestMeta) analysisRequestWi
 			Language: f.Language,
 			Role:     string(f.Role),
 			Content:  string(f.Content),
+			Symbols:  nonEmptyStrings(f.Symbols),
+			Imports:  nonEmptyStrings(f.Imports),
 		})
 	}
 	for _, m := range batch.Manifests {
@@ -123,6 +127,15 @@ func requestFrom(batch domain.AnalysisBatch, meta RequestMeta) analysisRequestWi
 func nonNilStrings(s []string) []string {
 	if s == nil {
 		return []string{}
+	}
+	return s
+}
+
+// nonEmptyStrings returns nil for an empty slice so that omitempty drops the
+// optional metadata field from the request JSON.
+func nonEmptyStrings(s []string) []string {
+	if len(s) == 0 {
+		return nil
 	}
 	return s
 }
@@ -163,18 +176,20 @@ type acceptedWire struct {
 // analysisWire is the JSON body of GET /v1/cli/analyses/{analysisUuid}, the
 // AnalysisResponse DTO of the backend.
 type analysisWire struct {
-	AnalysisUUID    string                   `json:"analysisUuid"`
-	Status          string                   `json:"status"`
-	ErrorCode       string                   `json:"errorCode"`
-	ResultAvailable bool                     `json:"resultAvailable"`
-	DurationMs      int64                    `json:"durationMs"`
-	Items           []analysisFindingWire    `json:"items"`
-	Dependencies    []analysisDependencyWire `json:"dependencies"`
+	AnalysisUUID     string                   `json:"analysisUuid"`
+	Status           string                   `json:"status"`
+	ErrorCode        string                   `json:"errorCode"`
+	ResultAvailable  bool                     `json:"resultAvailable"`
+	DurationMs       int64                    `json:"durationMs"`
+	Items            []analysisFindingWire    `json:"items"`
+	Dependencies     []analysisDependencyWire `json:"dependencies"`
+	AnalysisCoverage *analysisCoverageWire    `json:"analysisCoverage"`
 }
 
 // analysisDependencyWire is one entry of AnalysisResponse.dependencies, an
-// optional software composition analysis (SCA) finding of a manifest. Unknown
-// fields are ignored by encoding/json.
+// optional software composition analysis (SCA) finding of a manifest. The
+// engine sends the advisory text as "description" and the package ecosystem as
+// "ecosystem". Unknown fields are ignored by encoding/json.
 type analysisDependencyWire struct {
 	Manifest         string `json:"manifest"`
 	PackageName      string `json:"packageName"`
@@ -182,7 +197,8 @@ type analysisDependencyWire struct {
 	FixedVersion     string `json:"fixedVersion"`
 	CveID            string `json:"cveId"`
 	Severity         string `json:"severity"`
-	Summary          string `json:"summary"`
+	Description      string `json:"description"`
+	Ecosystem        string `json:"ecosystem"`
 }
 
 // analysisFindingWire is one entry of AnalysisResponse.items, the
@@ -196,6 +212,103 @@ type analysisFindingWire struct {
 	RuleID         string `json:"ruleId"`
 	Title          string `json:"title"`
 	Description    string `json:"description"`
+	Impact         string `json:"impact"`
 	Recommendation string `json:"recommendation"`
 	Status         string `json:"status"`
+}
+
+// analysisCoverageWire is the camelCase analysisCoverage block of the engine
+// response. It carries metadata only; every list may be absent or null.
+type analysisCoverageWire struct {
+	Knowledge   *knowledgeCoverageWire   `json:"knowledge"`
+	Sca         *scaCoverageWire         `json:"sca"`
+	Diagnostics *diagnosticsCoverageWire `json:"diagnostics"`
+}
+
+// knowledgeCoverageWire is the knowledge block of analysisCoverage.
+type knowledgeCoverageWire struct {
+	Enabled           bool                    `json:"enabled"`
+	Degraded          bool                    `json:"degraded"`
+	Queries           int                     `json:"queries"`
+	Chunks            int                     `json:"chunks"`
+	SurfaceCategories []string                `json:"surfaceCategories"`
+	Checklists        *checklistsCoverageWire `json:"checklists"`
+}
+
+// checklistsCoverageWire is the checklists block of the knowledge coverage.
+type checklistsCoverageWire struct {
+	Contexts   int      `json:"contexts"`
+	StackItems int      `json:"stackItems"`
+	StackIDs   []string `json:"stackIds"`
+}
+
+// scaCoverageWire is the sca block of analysisCoverage.
+type scaCoverageWire struct {
+	Status                string   `json:"status"`
+	Manifests             int      `json:"manifests"`
+	DependenciesExtracted int      `json:"dependenciesExtracted"`
+	DependenciesQueried   int      `json:"dependenciesQueried"`
+	AdvisoryDBIngestedAt  string   `json:"advisoryDbIngestedAt"`
+	CoveredEcosystems     []string `json:"coveredEcosystems"`
+	ObservedEcosystems    []string `json:"observedEcosystems"`
+	UncoveredEcosystems   []string `json:"uncoveredEcosystems"`
+}
+
+// diagnosticsCoverageWire is the diagnostics block of analysisCoverage.
+type diagnosticsCoverageWire struct {
+	CandidatesParsed   int `json:"candidatesParsed"`
+	CandidatesDropped  int `json:"candidatesDropped"`
+	LineRangesAdjusted int `json:"lineRangesAdjusted"`
+}
+
+// coverageFromWire converts the analysisCoverage block into the domain type. It
+// returns nil when the block is absent or null, so older engines fall back to
+// the generic report text. Null lists become empty, non-nil slices.
+func coverageFromWire(w *analysisCoverageWire) *domain.AnalysisCoverage {
+	if w == nil {
+		return nil
+	}
+	out := &domain.AnalysisCoverage{
+		Knowledge: domain.KnowledgeCoverage{
+			SurfaceCategories: nonNilStrings(nil),
+			Checklists:        domain.ChecklistCoverage{StackIDs: nonNilStrings(nil)},
+		},
+		Sca: domain.ScaCoverage{
+			CoveredEcosystems:   nonNilStrings(nil),
+			ObservedEcosystems:  nonNilStrings(nil),
+			UncoveredEcosystems: nonNilStrings(nil),
+		},
+	}
+	if k := w.Knowledge; k != nil {
+		out.Knowledge.Enabled = k.Enabled
+		out.Knowledge.Degraded = k.Degraded
+		out.Knowledge.Queries = k.Queries
+		out.Knowledge.Chunks = k.Chunks
+		out.Knowledge.SurfaceCategories = nonNilStrings(k.SurfaceCategories)
+		if c := k.Checklists; c != nil {
+			out.Knowledge.Checklists = domain.ChecklistCoverage{
+				Contexts:   c.Contexts,
+				StackItems: c.StackItems,
+				StackIDs:   nonNilStrings(c.StackIDs),
+			}
+		}
+	}
+	if s := w.Sca; s != nil {
+		out.Sca.Status = s.Status
+		out.Sca.Manifests = s.Manifests
+		out.Sca.DependenciesExtracted = s.DependenciesExtracted
+		out.Sca.DependenciesQueried = s.DependenciesQueried
+		out.Sca.AdvisoryDBIngestedAt = s.AdvisoryDBIngestedAt
+		out.Sca.CoveredEcosystems = nonNilStrings(s.CoveredEcosystems)
+		out.Sca.ObservedEcosystems = nonNilStrings(s.ObservedEcosystems)
+		out.Sca.UncoveredEcosystems = nonNilStrings(s.UncoveredEcosystems)
+	}
+	if d := w.Diagnostics; d != nil {
+		out.Diagnostics = domain.CoverageDiagnostics{
+			CandidatesParsed:   d.CandidatesParsed,
+			CandidatesDropped:  d.CandidatesDropped,
+			LineRangesAdjusted: d.LineRangesAdjusted,
+		}
+	}
+	return out
 }
