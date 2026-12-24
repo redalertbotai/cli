@@ -147,7 +147,7 @@ Use `--yes` in CI to skip the confirmation prompt that appears when a plan has
 more than 5 batches. A non-interactive run without `--yes` fails before
 submitting anything in that case.
 
-## Online analysis
+## Online analysis 
 
 Before any batch is submitted, `scan` calls `GET /v1/cli/auth/status` and
 `GET /v1/analysis/ingress-limits` (both authenticated with the same Bearer API
