@@ -1,0 +1,2 @@
+APP_NAME = "shop"
+LOG_LEVEL = "INFO"

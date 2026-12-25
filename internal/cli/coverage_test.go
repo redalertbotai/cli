@@ -33,10 +33,14 @@ func TestCoverageDerivation(t *testing.T) {
 		{BatchIndex: 1, Status: batchStatusCompleted},
 	}
 
-	got := buildCoverage(result, plan, results)
+	got := buildCoverage(result, plan, results, nil)
 
-	if got.FilesScanned != 3 {
-		t.Errorf("FilesScanned = %d, want 3", got.FilesScanned)
+	// Three primary files are in scope, but the batches carry no files, so none is analyzed.
+	if got.FilesInScope != 3 {
+		t.Errorf("FilesInScope = %d, want 3", got.FilesInScope)
+	}
+	if got.FilesAnalyzed != 0 || got.FilesScanned != got.FilesAnalyzed {
+		t.Errorf("FilesAnalyzed/FilesScanned = %d/%d, want 0/0", got.FilesAnalyzed, got.FilesScanned)
 	}
 	if got.ManifestsScanned != 1 {
 		t.Errorf("ManifestsScanned = %d, want 1", got.ManifestsScanned)

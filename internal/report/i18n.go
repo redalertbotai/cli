@@ -119,6 +119,15 @@ type reportCatalog struct {
 	scaUncoveredFmt             string
 	scaNoVulnsCoveredFmt        string
 	skippedMoreFmt              string
+
+	// Scope, analyzed/context and failed/omitted coverage labels (shared by Markdown and Terminal).
+	coverageInScope          string
+	coverageAnalyzed         string
+	coverageContextFiles     string
+	coverageFailedTitle      string
+	coverageContextOmitTitle string
+	coverageFailedCount      string
+	coverageContextOmitCount string
 }
 
 var englishCatalog = reportCatalog{
@@ -202,8 +211,8 @@ var englishCatalog = reportCatalog{
 	markdownFailures:     "Batch Failures",
 	markdownBatchPrefix:  "Batch",
 
-	coverageNotEvaluatedTitle:   "Not evaluated (infrastructure not sent)",
-	coverageNotEvaluatedNone:    "No infrastructure files were left unevaluated.",
+	coverageNotEvaluatedTitle:   "Not evaluated (infrastructure and config not sent)",
+	coverageNotEvaluatedNone:    "No infrastructure or configuration files were left unevaluated.",
 	coverageNotEvaluatedCount:   "Not evaluated",
 	coverageKnowledgeTitle:      "Knowledge and checklists",
 	coverageKnowledgeEnabled:    "Knowledge enabled",
@@ -232,6 +241,13 @@ var englishCatalog = reportCatalog{
 	scaUncoveredFmt:             "SCA did not evaluate %s; there is no conclusion for those ecosystems.",
 	scaNoVulnsCoveredFmt:        "No known vulnerabilities were found for the covered manifests (%s).",
 	skippedMoreFmt:              "... and %d more",
+	coverageInScope:             "Files in scope",
+	coverageAnalyzed:            "Files analyzed",
+	coverageContextFiles:        "Context files",
+	coverageFailedTitle:         "Files not evaluated (batch failed)",
+	coverageContextOmitTitle:    "Context not included (budget)",
+	coverageFailedCount:         "Files not evaluated",
+	coverageContextOmitCount:    "Context files omitted",
 }
 
 var ptBRCatalog = reportCatalog{
@@ -315,8 +331,8 @@ var ptBRCatalog = reportCatalog{
 	markdownFailures:     "Falhas de Lotes",
 	markdownBatchPrefix:  "Lote",
 
-	coverageNotEvaluatedTitle:   "Não avaliados (infraestrutura não enviada)",
-	coverageNotEvaluatedNone:    "Nenhum arquivo de infraestrutura ficou sem avaliação.",
+	coverageNotEvaluatedTitle:   "Não avaliados (infraestrutura e config não enviados)",
+	coverageNotEvaluatedNone:    "Nenhum arquivo de infraestrutura ou configuração ficou sem avaliação.",
 	coverageNotEvaluatedCount:   "Não avaliados",
 	coverageKnowledgeTitle:      "Conhecimento e checklists",
 	coverageKnowledgeEnabled:    "Conhecimento habilitado",
@@ -345,6 +361,13 @@ var ptBRCatalog = reportCatalog{
 	scaUncoveredFmt:             "O SCA não avaliou %s; não há conclusão para esses ecossistemas.",
 	scaNoVulnsCoveredFmt:        "Nenhuma vulnerabilidade conhecida foi encontrada nos manifestos cobertos (%s).",
 	skippedMoreFmt:              "... e mais %d",
+	coverageInScope:             "Arquivos no escopo",
+	coverageAnalyzed:            "Arquivos analisados",
+	coverageContextFiles:        "Arquivos de contexto",
+	coverageFailedTitle:         "Arquivos não avaliados (falha de lote)",
+	coverageContextOmitTitle:    "Contexto não incluído (orçamento)",
+	coverageFailedCount:         "Arquivos não avaliados",
+	coverageContextOmitCount:    "Arquivos de contexto omitidos",
 }
 
 func catalogFor(lang string) *reportCatalog {

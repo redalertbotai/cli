@@ -57,13 +57,15 @@ Code & Architecture Findings: 4
     Location:    app/log.py:5
 
 Scan Coverage
-  Files scanned:     12
+  Files in scope:    12
+  Files analyzed:    12
+  Context files:     0
   Manifests scanned: 1
   Batches:           2/3 completed (1 failed: TIMEOUT)
   Skipped files:     1
     oversized:
       - big/model.bin
-  Not evaluated (infrastructure not sent): none
+  Not evaluated (infrastructure and config not sent): none
   Batch failures:
     - batch 2 [TIMEOUT]: poll deadline exceeded
 `

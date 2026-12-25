@@ -297,7 +297,10 @@ func writeMarkdownSection(b *strings.Builder, label, text string, catalog *repor
 
 func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure, ac *domain.AnalysisCoverage, text *reportCatalog) {
 	fmt.Fprintf(b, "## %s\n\n", text.markdownCoverage)
-	fmt.Fprintf(b, "- **%s:** %d\n", text.markdownFiles, c.FilesScanned)
+	inScope, analyzed := coverageFileCounts(c)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageInScope, inScope)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageAnalyzed, analyzed)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageContextFiles, c.ContextFiles)
 	fmt.Fprintf(b, "- **%s:** %d\n", text.markdownManifests, c.ManifestsScanned)
 	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownBatches, batchCoverageSummary(c, errs, text))
 	fmt.Fprintf(b, "- **%s:** %d\n\n", text.markdownSkipped, len(c.Skipped))
@@ -310,6 +313,8 @@ func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.
 	}
 
 	writeMarkdownNotEvaluated(b, c.NotEvaluated, text)
+	writeMarkdownFailedBatchFiles(b, c.FailedBatchFiles, text)
+	writeMarkdownContextOmitted(b, c.ContextOmitted, text)
 
 	if len(errs) > 0 {
 		fmt.Fprintf(b, "### %s\n\n", text.markdownFailures)
@@ -334,6 +339,33 @@ func writeMarkdownNotEvaluated(b *strings.Builder, notEvaluated []domain.Skipped
 	}
 	fmt.Fprintf(b, "**%s:** %d\n\n", text.coverageNotEvaluatedCount, len(notEvaluated))
 	writeMarkdownSkippedGroups(b, notEvaluated, text)
+}
+
+// writeMarkdownFailedBatchFiles lists primary files whose batch failed, capped like skipped paths.
+func writeMarkdownFailedBatchFiles(b *strings.Builder, paths []string, text *reportCatalog) {
+	if len(paths) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "### %s\n\n", text.coverageFailedTitle)
+	fmt.Fprintf(b, "**%s:** %d\n\n", text.coverageFailedCount, len(paths))
+	shown, more := capPaths(paths)
+	for _, p := range shown {
+		fmt.Fprintf(b, "- %s\n", inlineOrDash(p))
+	}
+	if more > 0 {
+		b.WriteString("- " + fmt.Sprintf(text.skippedMoreFmt, more) + "\n")
+	}
+	b.WriteString("\n")
+}
+
+// writeMarkdownContextOmitted lists context candidates left out by the budget.
+func writeMarkdownContextOmitted(b *strings.Builder, omitted []domain.SkippedFile, text *reportCatalog) {
+	if len(omitted) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "### %s\n\n", text.coverageContextOmitTitle)
+	fmt.Fprintf(b, "**%s:** %d\n\n", text.coverageContextOmitCount, len(omitted))
+	writeMarkdownSkippedGroups(b, omitted, text)
 }
 
 // writeMarkdownSkippedGroups lists files grouped by reason, capping each group

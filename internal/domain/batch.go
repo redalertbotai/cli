@@ -80,6 +80,34 @@ type BatchFile struct {
 	// They are advisory hints, not trusted input, and must never be logged.
 	Symbols []string
 	Imports []string
+	// Context is true when the file is a copy included only as transversal context
+	// in this batch; the same file is primary in its own batch. It is never counted
+	// in TotalFiles. The wire layer serializes it as files[].context.
+	Context bool
+}
+
+// Caps applied to per-file transversal metadata. Items above the caps are omitted
+// (never truncated mid-token). Lengths are counted in runes.
+const (
+	MaxAnnotations   = 20
+	MaxAnnotationLen = 64
+	MaxRouteHints    = 20
+	MaxRouteHintLen  = 128
+)
+
+// NormalizeAnnotations sanitizes AST annotation/decorator names. Each value is trimmed,
+// stripped of values with control characters, de-duplicated, and sorted lexically.
+// Values longer than MaxAnnotationLen runes are omitted; only the first MaxAnnotations
+// are kept. An empty result is returned as nil.
+func NormalizeAnnotations(in []string) []string {
+	return normalizeMetadataList(in, MaxAnnotations, MaxAnnotationLen)
+}
+
+// NormalizeRouteHints sanitizes literal route prefixes found in a file. The rules match
+// NormalizeAnnotations, with MaxRouteHints items of at most MaxRouteHintLen runes.
+// An empty result is returned as nil.
+func NormalizeRouteHints(in []string) []string {
+	return normalizeMetadataList(in, MaxRouteHints, MaxRouteHintLen)
 }
 
 // NormalizeBatchMetadata sanitizes AST symbols and imports before they are sent
@@ -144,11 +172,16 @@ type AnalysisBatch struct {
 //
 // TotalFiles counts source files placed in batches. TotalChars is the sum of
 // the batches' TotalChars. Skipped lists files and manifests excluded from analysis.
+//
+// TotalFiles counts distinct primary files (BatchFile.Context == false) placed in
+// batches; context copies are not counted. ContextOmitted lists context candidates
+// that did not fit the context budget (SkipReasonContextBudget), ordered by Path.
 type BatchPlan struct {
-	Batches    []AnalysisBatch
-	Skipped    []SkippedFile
-	TotalFiles int
-	TotalChars int
+	Batches        []AnalysisBatch
+	Skipped        []SkippedFile
+	TotalFiles     int
+	TotalChars     int
+	ContextOmitted []SkippedFile
 }
 
 // FileMetadata is the neutral result of parsing one source file.
@@ -157,6 +190,12 @@ type FileMetadata struct {
 	Role                FileRole
 	InternalImportHints []string // raw import strings that may resolve to in-repo files
 	Symbols             []string
+	// Annotations and RouteHints are advisory transversal signals (see NormalizeAnnotations
+	// and NormalizeRouteHints). They are never serialized by the domain.
+	Annotations []string
+	RouteHints  []string
+	// ContextKind is the transversal context classification of the file (ContextKindNone if none).
+	ContextKind ContextKind
 }
 
 // Parser extracts role and import hints from a single file.

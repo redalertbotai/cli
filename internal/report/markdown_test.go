@@ -113,7 +113,9 @@ _Not provided._
 
 ## Scan Coverage & Skipped Files
 
-- **Files scanned:** 12
+- **Files in scope:** 12
+- **Files analyzed:** 12
+- **Context files:** 0
 - **Manifests scanned:** 1
 - **Batches:** 2/3 completed (1 failed: TIMEOUT)
 - **Skipped files:** 1
@@ -124,9 +126,9 @@ _Not provided._
 
 - big/model.bin
 
-### Not evaluated (infrastructure not sent)
+### Not evaluated (infrastructure and config not sent)
 
-No infrastructure files were left unevaluated.
+No infrastructure or configuration files were left unevaluated.
 
 ### Batch Failures
 

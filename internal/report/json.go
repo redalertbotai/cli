@@ -78,15 +78,23 @@ type jsonFinding struct {
 }
 
 type jsonCoverage struct {
-	FilesScanned     int           `json:"filesScanned"`
-	ManifestsScanned int           `json:"manifestsScanned"`
-	BatchesTotal     int           `json:"batchesTotal"`
-	BatchesCompleted int           `json:"batchesCompleted"`
-	BatchesFailed    int           `json:"batchesFailed"`
-	BatchesExecuted  int           `json:"batchesExecuted"`
+	// FilesScanned is the legacy field and equals FilesAnalyzed.
+	FilesScanned     int `json:"filesScanned"`
+	FilesInScope     int `json:"filesInScope"`
+	FilesAnalyzed    int `json:"filesAnalyzed"`
+	ManifestsScanned int `json:"manifestsScanned"`
+	BatchesTotal     int `json:"batchesTotal"`
+	BatchesCompleted int `json:"batchesCompleted"`
+	BatchesFailed    int `json:"batchesFailed"`
+	BatchesExecuted  int `json:"batchesExecuted"`
+	// FailedBatchFiles lists primary files of failed batches; always an array, never null.
+	FailedBatchFiles []string      `json:"failedBatchFiles"`
+	ContextFiles     int           `json:"contextFiles"`
 	Skipped          []jsonSkipped `json:"skipped"`
 	// NotEvaluated is always present and never null (empty array when none).
 	NotEvaluated []jsonSkipped `json:"notEvaluated"`
+	// ContextOmitted lists context candidates left out by the budget; always an array, never null.
+	ContextOmitted []jsonSkipped `json:"contextOmitted"`
 }
 
 // jsonAnalysisCoverage mirrors the engine's analysisCoverage block (camelCase).

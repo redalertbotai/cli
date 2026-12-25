@@ -27,6 +27,7 @@ func requestFrom(b domain.AnalysisBatch) requestFilesWire {
 			Content:  string(f.Content),
 			Symbols:  f.Symbols,
 			Imports:  f.Imports,
+			Context:  f.Context,
 		})
 	}
 	return out

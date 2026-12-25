@@ -616,3 +616,54 @@ func TestRequestWireStringMasksContentAndKey(t *testing.T) {
 		t.Fatalf("llmOverride String() must mask the API key")
 	}
 }
+
+// TestSubmitContextFlagOnlyOnContextCopies verifies the body actually sent over
+// HTTP: the primary file carries no context member, and only the context copy
+// carries "context":true; a batch without context stays free of the member.
+func TestSubmitContextFlagOnlyOnContextCopies(t *testing.T) {
+	batch := domain.AnalysisBatch{
+		Index: 1, Total: 1,
+		Files: []domain.BatchFile{
+			{Path: "src/A.go", Language: "go", Role: domain.RoleEntrypoint, Content: []byte("package a")},
+			{Path: "src/mw.go", Language: "go", Role: domain.RoleService, Content: []byte("package mw"), Context: true},
+		},
+	}
+	var body []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body = readRequestBody(t, r)
+		writeAccepted(w, "1500")
+	}))
+	defer srv.Close()
+
+	if _, err := newSubmitTestClient(t, srv).Submit(context.Background(), batch, testMeta()); err != nil {
+		t.Fatalf("Submit() error = %v", err)
+	}
+	var seen struct {
+		Files []map[string]any `json:"files"`
+	}
+	if err := json.Unmarshal(body, &seen); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if len(seen.Files) != 2 {
+		t.Fatalf("files = %d, want 2", len(seen.Files))
+	}
+	for _, f := range seen.Files {
+		path, _ := f["path"].(string)
+		_, hasCtx := f["context"]
+		switch path {
+		case "src/mw.go":
+			if f["context"] != true {
+				t.Errorf("context copy context = %v, want true", f["context"])
+			}
+		case "src/A.go":
+			if hasCtx {
+				t.Errorf("primary file must omit context, got %v", f["context"])
+			}
+		default:
+			t.Errorf("unexpected file %q", path)
+		}
+	}
+	if strings.Contains(string(body), `"context":false`) {
+		t.Fatalf("context:false must never be serialized")
+	}
+}

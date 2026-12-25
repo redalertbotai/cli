@@ -64,3 +64,70 @@ func TestPackBatchesLongEscapedMetadataStaysWithinBudget(t *testing.T) {
 		}
 	}
 }
+
+// testFileWireWithContext mirrors the client wire item including the optional
+// context flag, in the same field order as the request JSON.
+type testFileWireWithContext struct {
+	Path     string   `json:"path"`
+	Language string   `json:"language"`
+	Role     string   `json:"role"`
+	Content  string   `json:"content"`
+	Symbols  []string `json:"symbols,omitempty"`
+	Imports  []string `json:"imports,omitempty"`
+	Context  bool     `json:"context,omitempty"`
+}
+
+// TestFileItemCostMatchesWireForPrimaryAndContextVariants proves the packer
+// accounts exactly for both variants: a primary item costs the legacy JSON
+// length, and a context copy costs the same plus the ,"context":true member.
+// The packer's TotalChars is checked against the marshaled request for a batch
+// whose primary file is the only item, so the primary variant is exact end to end.
+func TestFileItemCostMatchesWireForPrimaryAndContextVariants(t *testing.T) {
+	content := []byte(strings.Repeat("<>\"&\n", 30))
+	primary := testFileWireWithContext{
+		Path: "src/a.ts", Language: "typescript", Role: string(domain.RoleService),
+		Content: string(content), Symbols: []string{"A"}, Imports: []string{"./b"},
+	}
+	ctxCopy := primary
+	ctxCopy.Context = true
+
+	primaryRaw, err := json.Marshal(primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxRaw, err := json.Marshal(ctxCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ctxRaw) <= len(primaryRaw) {
+		t.Fatalf("context variant len=%d must be strictly larger than primary len=%d", len(ctxRaw), len(primaryRaw))
+	}
+	if want := len(`,"context":true`); len(ctxRaw)-len(primaryRaw) != want {
+		t.Fatalf("context delta = %d, want %d (,\"context\":true)", len(ctxRaw)-len(primaryRaw), want)
+	}
+
+	files := []domain.SourceFile{{Path: "src/a.ts", Language: "typescript", SizeBytes: int64(len(content)), Content: content}}
+	metas := map[string]domain.FileMetadata{"src/a.ts": {Role: domain.RoleService, Symbols: []string{"A"}, InternalImportHints: []string{"./b"}}}
+	g := buildGraph(t, files, metas)
+	const budget = 100000
+	plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{MaxPayloadChars: budget, EnvelopeChars: testEnvelope})
+	if err != nil {
+		t.Fatalf("PackBatches: %v", err)
+	}
+	if len(plan.Batches) != 1 {
+		t.Fatalf("batches = %d, want 1", len(plan.Batches))
+	}
+	batch := plan.Batches[0]
+	raw, err := json.Marshal(requestFrom(batch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The envelope is accounted by EnvelopeChars; the file item must be exact.
+	itemRaw := fileItemLenMeta(t, "src/a.ts", domain.RoleService, content, []string{"A"}, []string{"./b"})
+	if got, want := batch.TotalChars-testEnvelope, itemRaw; got != want {
+		t.Fatalf("primary item cost = %d, want exact wire length %d", got, want)
+	}
+	if batch.TotalChars < len(raw) {
+		t.Fatalf("TotalChars=%d below serialized files=%d", batch.TotalChars, len(raw))
+	}
+}

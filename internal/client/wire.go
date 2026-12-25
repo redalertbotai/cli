@@ -45,6 +45,9 @@ type fileWire struct {
 	Content  string   `json:"content"`
 	Symbols  []string `json:"symbols,omitempty"`
 	Imports  []string `json:"imports,omitempty"`
+	// Context marks a transversal-context copy. It is serialized only when true,
+	// so payloads without context stay byte-identical to the legacy format.
+	Context bool `json:"context,omitempty"`
 }
 
 // manifestWire is one dependency manifest of the request.
@@ -104,6 +107,7 @@ func requestFrom(batch domain.AnalysisBatch, meta RequestMeta) analysisRequestWi
 			Content:  string(f.Content),
 			Symbols:  nonEmptyStrings(f.Symbols),
 			Imports:  nonEmptyStrings(f.Imports),
+			Context:  f.Context,
 		})
 	}
 	for _, m := range batch.Manifests {

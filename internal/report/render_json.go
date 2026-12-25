@@ -53,6 +53,13 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 		notEvaluated = append(notEvaluated, jsonSkipped{Path: s.Path, Reason: s.Reason})
 	}
 
+	contextOmitted := make([]jsonSkipped, 0, len(r.Coverage.ContextOmitted))
+	for _, s := range r.Coverage.ContextOmitted {
+		contextOmitted = append(contextOmitted, jsonSkipped{Path: s.Path, Reason: s.Reason})
+	}
+
+	inScope, analyzed := coverageFileCounts(r.Coverage)
+
 	errs := make([]jsonError, 0, len(r.Errors))
 	for _, e := range r.Errors {
 		errs = append(errs, jsonError{
@@ -85,14 +92,19 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 		Dependencies: deps,
 		Findings:     findings,
 		Coverage: jsonCoverage{
-			FilesScanned:     r.Coverage.FilesScanned,
+			FilesScanned:     analyzed,
+			FilesInScope:     inScope,
+			FilesAnalyzed:    analyzed,
 			ManifestsScanned: r.Coverage.ManifestsScanned,
 			BatchesTotal:     r.Coverage.TotalBatches,
 			BatchesCompleted: r.Coverage.CompletedBatches,
 			BatchesFailed:    r.Coverage.FailedBatches,
 			BatchesExecuted:  r.Coverage.CompletedBatches,
+			FailedBatchFiles: nonNilStrings(r.Coverage.FailedBatchFiles),
+			ContextFiles:     r.Coverage.ContextFiles,
 			Skipped:          skipped,
 			NotEvaluated:     notEvaluated,
+			ContextOmitted:   contextOmitted,
 		},
 		Errors: errs,
 	}

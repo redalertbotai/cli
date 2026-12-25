@@ -22,6 +22,7 @@ func renderDryRun(w io.Writer, result domain.ScanResult, plan domain.BatchPlan, 
 	fmt.Fprintf(&b, "Stacks: %s\n", formatStacks(result.Stacks))
 	writeBatches(&b, plan, maxPayloadChars)
 	writeCoverage(&b, result, plan)
+	writeContextOmitted(&b, plan.ContextOmitted)
 	writeNotEvaluated(&b, result.NotEvaluated)
 	writeSkipped(&b, mergeSkipped(result.Skipped, plan.Skipped))
 
@@ -32,6 +33,9 @@ func renderDryRun(w io.Writer, result domain.ScanResult, plan domain.BatchPlan, 
 }
 
 // writeBatches appends the batch summary followed by one block per batch.
+// files= counts primary files (compatible with earlier output) and context=
+// counts transversal context copies. Context copies are listed with a
+// "context: true" label. Only paths, roles and sizes are printed.
 func writeBatches(b *strings.Builder, plan domain.BatchPlan, maxPayloadChars int64) {
 	batches := make([]domain.AnalysisBatch, len(plan.Batches))
 	copy(batches, plan.Batches)
@@ -44,15 +48,16 @@ func writeBatches(b *strings.Builder, plan domain.BatchPlan, maxPayloadChars int
 		if total <= 0 {
 			total = len(batches)
 		}
-		fmt.Fprintf(b, "Batch %d/%d: files=%d manifests=%d chars=%d/%d roles: %s\n",
-			batch.Index, total, len(batch.Files), len(batch.Manifests),
-			batch.TotalChars, maxPayloadChars, formatRoles(batch.Files))
+		primary, context := splitBatchFiles(batch.Files)
+		fmt.Fprintf(b, "Batch %d/%d: files=%d context=%d manifests=%d chars=%d/%d roles: %s\n",
+			batch.Index, total, len(primary), len(context), len(batch.Manifests),
+			batch.TotalChars, maxPayloadChars, formatRoles(primary))
 
-		files := make([]domain.BatchFile, len(batch.Files))
-		copy(files, batch.Files)
-		sort.SliceStable(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-		for _, file := range files {
+		for _, file := range primary {
 			fmt.Fprintf(b, "  %-12s %s\t%d bytes\n", roleLabel(file.Role), file.Path, file.SizeBytes)
+		}
+		for _, file := range context {
+			fmt.Fprintf(b, "  %-12s %s\t%d bytes\tcontext: true\n", roleLabel(file.Role), file.Path, file.SizeBytes)
 		}
 
 		manifests := make([]domain.ManifestFile, len(batch.Manifests))
@@ -64,20 +69,62 @@ func writeBatches(b *strings.Builder, plan domain.BatchPlan, maxPayloadChars int
 	}
 }
 
-// writeCoverage reports how much of the scanned inventory made it into batches.
+// splitBatchFiles separates the primary files from the context copies of one
+// batch, each sorted by path. The input slice is not modified.
+func splitBatchFiles(files []domain.BatchFile) (primary, context []domain.BatchFile) {
+	for _, file := range files {
+		if file.Context {
+			context = append(context, file)
+		} else {
+			primary = append(primary, file)
+		}
+	}
+	byPath := func(a, b domain.BatchFile) int { return strings.Compare(a.Path, b.Path) }
+	slices.SortStableFunc(primary, byPath)
+	slices.SortStableFunc(context, byPath)
+	return primary, context
+}
+
+// writeCoverage reports how much of the inventory made it into batches: primary
+// files over the primary files in scope, distinct context paths, and manifests.
 func writeCoverage(b *strings.Builder, result domain.ScanResult, plan domain.BatchPlan) {
-	files := make(map[string]struct{})
+	primaries := make(map[string]struct{})
+	contexts := make(map[string]struct{})
 	manifests := make(map[string]struct{})
 	for _, batch := range plan.Batches {
 		for _, file := range batch.Files {
-			files[file.Path] = struct{}{}
+			if file.Context {
+				contexts[file.Path] = struct{}{}
+			} else {
+				primaries[file.Path] = struct{}{}
+			}
 		}
 		for _, manifest := range batch.Manifests {
 			manifests[manifest.Path] = struct{}{}
 		}
 	}
-	fmt.Fprintf(b, "Coverage: source files %d/%d in batches; manifests %d/%d attached\n",
-		len(files), len(result.Files), len(manifests), len(result.Manifests))
+	inScope := 0
+	for _, f := range result.Files {
+		if !f.ContextOnly {
+			inScope++
+		}
+	}
+	fmt.Fprintf(b, "Coverage: primary files %d/%d in batches; context files %d distinct; manifests %d/%d attached\n",
+		len(primaries), inScope, len(contexts), len(manifests), len(result.Manifests))
+}
+
+// writeContextOmitted lists context candidates left out by the context budget,
+// with their count. Only paths are printed; these are never primary files.
+func writeContextOmitted(b *strings.Builder, omitted []domain.SkippedFile) {
+	paths := make([]string, 0, len(omitted))
+	for _, entry := range omitted {
+		paths = append(paths, entry.Path)
+	}
+	sort.Strings(paths)
+	fmt.Fprintf(b, "Context omitted (budget): %d\n", len(paths))
+	for _, p := range paths {
+		fmt.Fprintf(b, "    %s\n", p)
+	}
 }
 
 // writeNotEvaluated lists the curated infrastructure paths that were left out
@@ -89,7 +136,7 @@ func writeNotEvaluated(b *strings.Builder, notEvaluated []domain.SkippedFile) {
 	}
 	sort.Strings(paths)
 
-	fmt.Fprintf(b, "Not evaluated (infrastructure, use --include-infra to analyze): %d\n", len(paths))
+	fmt.Fprintf(b, "Not evaluated (infrastructure and config not sent to analysis): %d\n", len(paths))
 	for _, p := range paths {
 		fmt.Fprintf(b, "    %s\n", p)
 	}

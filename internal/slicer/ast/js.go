@@ -9,7 +9,8 @@ import (
 )
 
 // extractJS collects ES module and CommonJS import specifiers, exported
-// declarations, and Express/Next.js/NestJS/ORM role hints for JS, TS and TSX.
+// declarations, Express/Next.js/NestJS/ORM role hints, decorator names and
+// literal route strings (without interpolation) for JS, TS and TSX.
 func extractJS(root *sitter.Node, content []byte) fileFacts {
 	var f fileFacts
 	walk(root, func(n *sitter.Node) {
@@ -31,6 +32,18 @@ func extractJS(root *sitter.Node, content []byte) fileFacts {
 			}
 		}
 	})
+	walk(root, func(n *sitter.Node) {
+		switch n.Type() {
+		case "string", "template_string":
+			if r := routeLiteral(n.Content(content)); r != "" {
+				f.routeHints = append(f.routeHints, r)
+			}
+		case "decorator":
+			if name := jsDecoratorName(n, content); name != "" {
+				f.annotations = append(f.annotations, name)
+			}
+		}
+	})
 	src := string(content)
 	if containsAny(src, "express.Router(", "app.get(", "app.post(", "router.get(", "@Controller(", "NextResponse", "export async function GET", "export async function POST") {
 		f.roles = append(f.roles, domain.RoleEntrypoint)
@@ -42,6 +55,30 @@ func extractJS(root *sitter.Node, content []byte) fileFacts {
 		f.roles = append(f.roles, domain.RoleService)
 	}
 	return f
+}
+
+// jsDecoratorName returns the callee name of a decorator such as @UseGuards(...),
+// reduced to its simple identifier. Member expressions yield their last segment.
+func jsDecoratorName(n *sitter.Node, content []byte) string {
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		c := n.NamedChild(i)
+		switch c.Type() {
+		case "identifier":
+			return c.Content(content)
+		case "call_expression":
+			fn := c.ChildByFieldName("function")
+			if fn == nil {
+				return ""
+			}
+			if fn.Type() == "member_expression" {
+				return fieldText(fn, "property", content)
+			}
+			return fn.Content(content)
+		case "member_expression":
+			return fieldText(c, "property", content)
+		}
+	}
+	return ""
 }
 
 // collectExportedName records names of exported functions, classes and

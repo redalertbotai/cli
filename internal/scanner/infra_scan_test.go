@@ -130,7 +130,7 @@ func TestWalkRecordsInfraAsNotEvaluatedWithoutReading(t *testing.T) {
 
 func TestWalkIncludeInfraAddsSourceFiles(t *testing.T) {
 	fsys := infraFixture()
-	got, err := walkWithRoot(context.Background(), fsys, "", 0, true)
+	got, err := walkWithRoot(context.Background(), fsys, "", 0, &scanState{includeInfra: true})
 	if err != nil {
 		t.Fatalf("walkWithRoot: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestWalkIncludeInfraRespectsBinarySkip(t *testing.T) {
 	fsys := fstest.MapFS{
 		"Dockerfile": {Data: []byte("FROM scratch\x00\x01binary")},
 	}
-	got, err := walkWithRoot(context.Background(), fsys, "", 0, true)
+	got, err := walkWithRoot(context.Background(), fsys, "", 0, &scanState{includeInfra: true})
 	if err != nil {
 		t.Fatalf("walkWithRoot: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestWalkInfraStillSubjectToSensitiveIgnoreAndOversize(t *testing.T) {
 		".redalertignore":    {Data: []byte("docker-compose.yml\n")},
 		"scripts/install.sh": {Data: []byte("#!/bin/sh\n")},
 	}
-	got, err := walkWithRoot(context.Background(), fsys, "", 32, true)
+	got, err := walkWithRoot(context.Background(), fsys, "", 32, &scanState{includeInfra: true})
 	if err != nil {
 		t.Fatalf("walkWithRoot: %v", err)
 	}
