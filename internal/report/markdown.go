@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -358,14 +359,58 @@ func writeMarkdownFailedBatchFiles(b *strings.Builder, paths []string, text *rep
 	b.WriteString("\n")
 }
 
-// writeMarkdownContextOmitted lists context candidates left out by the budget.
-func writeMarkdownContextOmitted(b *strings.Builder, omitted []domain.SkippedFile, text *reportCatalog) {
+// writeMarkdownContextOmitted lists context candidates omitted in at least one
+// eligible batch, showing the omitted and included batch indexes per path.
+func writeMarkdownContextOmitted(b *strings.Builder, omitted []domain.ContextOmission, text *reportCatalog) {
 	if len(omitted) == 0 {
 		return
 	}
+	entries := sortedContextOmissions(omitted)
 	fmt.Fprintf(b, "### %s\n\n", text.coverageContextOmitTitle)
-	fmt.Fprintf(b, "**%s:** %d\n\n", text.coverageContextOmitCount, len(omitted))
-	writeMarkdownSkippedGroups(b, omitted, text)
+	fmt.Fprintf(b, "**%s:** %d\n\n", text.coverageContextOmitCount, len(entries))
+	limit := len(entries)
+	more := 0
+	if limit > skippedReasonCap {
+		limit = skippedReasonCap
+		more = len(entries) - limit
+	}
+	for _, entry := range entries[:limit] {
+		fmt.Fprintf(b, "- %s: %s\n", inlineOrDash(entry.Path), contextOmissionPhrase(entry, text))
+	}
+	if more > 0 {
+		b.WriteString("- " + fmt.Sprintf(text.skippedMoreFmt, more) + "\n")
+	}
+	b.WriteString("\n")
+}
+
+// sortedContextOmissions returns a copy of entries sorted by path.
+func sortedContextOmissions(in []domain.ContextOmission) []domain.ContextOmission {
+	out := make([]domain.ContextOmission, len(in))
+	copy(out, in)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+// contextOmissionPhrase formats the omitted/included batch sentence for one entry.
+func contextOmissionPhrase(entry domain.ContextOmission, text *reportCatalog) string {
+	omitted := formatBatchNumbers(entry.BatchIndexes)
+	included := formatBatchNumbers(entry.IncludedBatchIndexes)
+	if included == "" {
+		return fmt.Sprintf(text.coverageContextOmittedOnlyFmt, omitted)
+	}
+	return fmt.Sprintf(text.coverageContextOmittedIncludedFmt, omitted, included)
+}
+
+// formatBatchNumbers formats sorted batch indexes as "1, 2, 5"; empty returns "".
+func formatBatchNumbers(indexes []int) string {
+	if len(indexes) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(indexes))
+	for _, index := range indexes {
+		parts = append(parts, strconv.Itoa(index))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // writeMarkdownSkippedGroups lists files grouped by reason, capping each group

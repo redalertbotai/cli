@@ -53,9 +53,14 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 		notEvaluated = append(notEvaluated, jsonSkipped{Path: s.Path, Reason: s.Reason})
 	}
 
-	contextOmitted := make([]jsonSkipped, 0, len(r.Coverage.ContextOmitted))
+	contextOmitted := make([]jsonContextOmission, 0, len(r.Coverage.ContextOmitted))
 	for _, s := range r.Coverage.ContextOmitted {
-		contextOmitted = append(contextOmitted, jsonSkipped{Path: s.Path, Reason: s.Reason})
+		contextOmitted = append(contextOmitted, jsonContextOmission{
+			Path:                 s.Path,
+			Reason:               s.Reason,
+			BatchIndexes:         nonNilInts(s.BatchIndexes),
+			IncludedBatchIndexes: nonNilInts(s.IncludedBatchIndexes),
+		})
 	}
 
 	inScope, analyzed := coverageFileCounts(r.Coverage)
@@ -154,4 +159,14 @@ func nonNilStrings(in []string) []string {
 		return []string{}
 	}
 	return in
+}
+
+// nonNilInts returns a copy of in, or an empty non-nil slice when in is nil.
+func nonNilInts(in []int) []int {
+	if in == nil {
+		return []int{}
+	}
+	out := make([]int, len(in))
+	copy(out, in)
+	return out
 }

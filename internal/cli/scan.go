@@ -580,7 +580,7 @@ func buildCoverage(result domain.ScanResult, plan domain.BatchPlan, results []do
 		ContextFiles:     len(contextSent),
 		Skipped:          mergeSkipped(result.Skipped, plan.Skipped),
 		NotEvaluated:     sortedNotEvaluated(result.NotEvaluated),
-		ContextOmitted:   sortedSkipped(plan.ContextOmitted),
+		ContextOmitted:   sortedContextOmissions(plan.ContextOmitted),
 	}
 }
 
@@ -592,12 +592,6 @@ func sortedKeys(set map[string]struct{}) []string {
 	}
 	slices.Sort(out)
 	return out
-}
-
-// sortedSkipped returns a sorted, de-duplicated copy of entries by path then
-// reason. It never returns nil so JSON renders [].
-func sortedSkipped(in []domain.SkippedFile) []domain.SkippedFile {
-	return mergeSkipped(in, nil)
 }
 
 // sortedNotEvaluated returns a copy of the not-evaluated entries ordered by
@@ -612,6 +606,44 @@ func sortedNotEvaluated(in []domain.SkippedFile) []domain.SkippedFile {
 		return strings.Compare(a.Reason, b.Reason)
 	})
 	return out
+}
+
+// sortedContextOmissions returns a deep, sorted copy of context omissions by
+// path with sorted, de-duplicated batch indexes. It never returns nil.
+func sortedContextOmissions(in []domain.ContextOmission) []domain.ContextOmission {
+	out := make([]domain.ContextOmission, len(in))
+	for i, entry := range in {
+		out[i] = domain.ContextOmission{
+			Path:                 entry.Path,
+			Reason:               entry.Reason,
+			BatchIndexes:         sortedUniqueIndexes(entry.BatchIndexes),
+			IncludedBatchIndexes: sortedUniqueIndexes(entry.IncludedBatchIndexes),
+		}
+	}
+	slices.SortStableFunc(out, func(a, b domain.ContextOmission) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Reason, b.Reason)
+	})
+	return out
+}
+
+// sortedUniqueIndexes returns a sorted unique copy of batch indexes. Empty and
+// nil inputs return nil.
+func sortedUniqueIndexes(values []int) []int {
+	if len(values) == 0 {
+		return nil
+	}
+	out := slices.Clone(values)
+	slices.Sort(out)
+	dedup := out[:1]
+	for _, v := range out[1:] {
+		if v != dedup[len(dedup)-1] {
+			dedup = append(dedup, v)
+		}
+	}
+	return dedup
 }
 
 // countCompleted counts the batch results with a successful terminal status.

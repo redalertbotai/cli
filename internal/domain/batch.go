@@ -175,13 +175,14 @@ type AnalysisBatch struct {
 //
 // TotalFiles counts distinct primary files (BatchFile.Context == false) placed in
 // batches; context copies are not counted. ContextOmitted lists context candidates
-// that did not fit the context budget (SkipReasonContextBudget), ordered by Path.
+// that did not fit the context budget in at least one eligible batch
+// (SkipReasonContextBudget), ordered by Path.
 type BatchPlan struct {
 	Batches        []AnalysisBatch
 	Skipped        []SkippedFile
 	TotalFiles     int
 	TotalChars     int
-	ContextOmitted []SkippedFile
+	ContextOmitted []ContextOmission
 }
 
 // FileMetadata is the neutral result of parsing one source file.
@@ -194,6 +195,10 @@ type FileMetadata struct {
 	// and NormalizeRouteHints). They are never serialized by the domain.
 	Annotations []string
 	RouteHints  []string
+	// RouteDefining reports whether the file declares or registers server routes
+	// (controller mappings, route decorators, router registrations). It is advisory,
+	// never serialized, and combined with Role==RoleEntrypoint by the packer.
+	RouteDefining bool
 	// ContextKind is the transversal context classification of the file (ContextKindNone if none).
 	ContextKind ContextKind
 }

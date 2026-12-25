@@ -62,3 +62,72 @@ func TestPackedPayloadStaysWithinBudgetAfterJSONEscaping(t *testing.T) {
 		}
 	}
 }
+
+func TestPackedPayloadWithSharedAndTransversalContextNeverExceedsBudget(t *testing.T) {
+	dense := strings.Repeat("x", 200)
+	files := []domain.SourceFile{
+		{Path: "src/c1.ts", Language: "typescript", Content: []byte(dense)},
+		{Path: "src/s1.ts", Language: "typescript", Content: []byte(dense)},
+		{Path: "src/r1.ts", Language: "typescript", Content: []byte(dense)},
+		{Path: "src/c2.ts", Language: "typescript", Content: []byte(dense)},
+		{Path: "src/s2.ts", Language: "typescript", Content: []byte(dense)},
+		{Path: "src/r2.ts", Language: "typescript", Content: []byte(dense)},
+		{Path: "src/shared.ts", Language: "typescript", Content: []byte(dense)},
+	}
+	metas := map[string]domain.FileMetadata{
+		"src/c1.ts":     {Role: domain.RoleEntrypoint, InternalImportHints: []string{"./s1"}},
+		"src/s1.ts":     {Role: domain.RoleService, InternalImportHints: []string{"./r1"}},
+		"src/r1.ts":     {Role: domain.RoleRepository, InternalImportHints: []string{"./shared"}},
+		"src/c2.ts":     {Role: domain.RoleEntrypoint, InternalImportHints: []string{"./s2"}},
+		"src/s2.ts":     {Role: domain.RoleService, InternalImportHints: []string{"./r2"}},
+		"src/r2.ts":     {Role: domain.RoleRepository, InternalImportHints: []string{"./shared"}},
+		"src/shared.ts": {Role: domain.RoleShared},
+	}
+	for i := 0; i < 4; i++ {
+		filePath := fmt.Sprintf("src/controls/filter%d.ts", i)
+		files = append(files, domain.SourceFile{Path: filePath, Language: "typescript", Content: []byte(dense)})
+		metas[filePath] = domain.FileMetadata{Role: domain.RoleService, ContextKind: domain.ContextKindGlobalControl}
+	}
+	g := graph.Build(files, metas, graph.Options{})
+
+	maxContextCopies := 0
+	for budget := 2400; budget <= 6000; budget += 100 {
+		meta := testMeta()
+		meta.MaxPayloadChars = budget
+		envelope := RequestEnvelopeChars(meta)
+		plan, err := packer.PackBatches(g, files, metas, nil, packer.Options{
+			MaxPayloadChars: budget,
+			EnvelopeChars:   envelope,
+		})
+		if err != nil {
+			t.Fatalf("budget %d: PackBatches: %v", budget, err)
+		}
+		contextCopies := 0
+		for _, batch := range plan.Batches {
+			if batch.TotalChars > budget {
+				t.Fatalf("budget %d batch %d TotalChars=%d exceeds budget", budget, batch.Index, batch.TotalChars)
+			}
+			raw, err := json.Marshal(requestFrom(batch, meta))
+			if err != nil {
+				t.Fatalf("budget %d batch %d marshal: %v", budget, batch.Index, err)
+			}
+			if len(raw) > budget {
+				t.Fatalf("budget %d batch %d serialized payload=%d exceeds budget", budget, batch.Index, len(raw))
+			}
+			if len(raw) > batch.TotalChars {
+				t.Fatalf("budget %d batch %d TotalChars=%d underestimates serialized payload=%d", budget, batch.Index, batch.TotalChars, len(raw))
+			}
+			for _, f := range batch.Files {
+				if f.Context {
+					contextCopies++
+				}
+			}
+		}
+		if contextCopies > maxContextCopies {
+			maxContextCopies = contextCopies
+		}
+	}
+	if maxContextCopies < 2 {
+		t.Fatalf("test fixture exercised only %d context copy(ies) in a batch; need at least 2", maxContextCopies)
+	}
+}

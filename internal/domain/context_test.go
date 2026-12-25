@@ -155,8 +155,8 @@ func TestNormalizationDoesNotMutateInput(t *testing.T) {
 
 func TestFileMetadataZeroValueIsNone(t *testing.T) {
 	var m FileMetadata
-	if m.ContextKind != ContextKindNone || m.Annotations != nil || m.RouteHints != nil {
-		t.Fatalf("zero FileMetadata = %+v, want no context", m)
+	if m.ContextKind != ContextKindNone || m.Annotations != nil || m.RouteHints != nil || m.RouteDefining {
+		t.Fatalf("zero FileMetadata = %+v, want no context or route definer", m)
 	}
 }
 
@@ -171,10 +171,14 @@ func TestDomainContextFieldsHaveNoJSONTags(t *testing.T) {
 	// The domain has no wire contract: the new context fields carry no json tags.
 	// The client wire layer (internal/client) owns the JSON shape of files[].context.
 	fields := map[string]reflect.Type{
-		"BatchPlan.ContextOmitted": reflect.TypeOf(BatchPlan{}),
-		"Coverage.ContextOmitted":  reflect.TypeOf(Coverage{}),
-		"BatchFile.Context":        reflect.TypeOf(BatchFile{}),
-		"FileMetadata.ContextKind": reflect.TypeOf(FileMetadata{}),
+		"BatchPlan.ContextOmitted":             reflect.TypeOf(BatchPlan{}),
+		"Coverage.ContextOmitted":              reflect.TypeOf(Coverage{}),
+		"BatchFile.Context":                    reflect.TypeOf(BatchFile{}),
+		"FileMetadata.ContextKind":             reflect.TypeOf(FileMetadata{}),
+		"FileMetadata.RouteDefining":           reflect.TypeOf(FileMetadata{}),
+		"ContextOmission.Path":                 reflect.TypeOf(ContextOmission{}),
+		"ContextOmission.BatchIndexes":         reflect.TypeOf(ContextOmission{}),
+		"ContextOmission.IncludedBatchIndexes": reflect.TypeOf(ContextOmission{}),
 	}
 	for name, typ := range fields {
 		field := name[strings.Index(name, ".")+1:]
