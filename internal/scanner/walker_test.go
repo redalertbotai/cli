@@ -484,3 +484,22 @@ func TestWalkExcludesTestsAndFixturesByDefault(t *testing.T) {
 		t.Fatalf("Files = %v, want only main.go (tests and fixtures excluded)", files)
 	}
 }
+
+func TestWalkOmitsEmptySourceFiles(t *testing.T) {
+	fsys := fstest.MapFS{
+		"main.go":         {Data: []byte("package main\n")},
+		"pkg/__init__.py": {Data: []byte{}},
+		"empty.go":        {Data: []byte{}},
+	}
+	got, err := Walk(context.Background(), fsys, 0)
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	var files []string
+	for _, f := range got.Files {
+		files = append(files, f.Path)
+	}
+	if !reflect.DeepEqual(files, []string{"main.go"}) {
+		t.Fatalf("Files = %v, want only main.go (empty files omitted)", files)
+	}
+}
