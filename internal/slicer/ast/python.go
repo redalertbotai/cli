@@ -9,7 +9,8 @@ import (
 )
 
 // extractPython collects imported modules and public top-level functions and
-// classes, plus FastAPI/Flask-style route decorators.
+// classes, FastAPI/Flask-style route decorators, decorator names and literal
+// route strings.
 func extractPython(root *sitter.Node, content []byte) fileFacts {
 	var f fileFacts
 	walk(root, func(n *sitter.Node) {
@@ -28,8 +29,16 @@ func extractPython(root *sitter.Node, content []byte) fileFacts {
 				f.imports = append(f.imports, m)
 			}
 		case "decorator":
-			if d := n.Content(content); containsAny(d, "@app.", "@router.", "@bp.", "@blueprint.") {
+			d := n.Content(content)
+			if containsAny(d, "@app.", "@router.", "@bp.", "@blueprint.") {
 				f.roles = append(f.roles, domain.RoleEntrypoint)
+			}
+			if name := pythonDecoratorName(d); name != "" {
+				f.annotations = append(f.annotations, name)
+			}
+		case "string":
+			if r := routeLiteral(n.Content(content)); r != "" {
+				f.routeHints = append(f.routeHints, r)
 			}
 		}
 	})
@@ -39,6 +48,16 @@ func extractPython(root *sitter.Node, content []byte) fileFacts {
 		}
 	}
 	return f
+}
+
+// pythonDecoratorName normalizes a decorator source text such as "@app.middleware('http')"
+// to its dotted name "app.middleware". Arguments and the leading "@" are dropped.
+func pythonDecoratorName(d string) string {
+	d = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(d), "@"))
+	if i := strings.IndexAny(d, "(\n\r"); i >= 0 {
+		d = d[:i]
+	}
+	return strings.TrimSpace(d)
 }
 
 // topLevelPythonDefs returns module-level function and class definitions,

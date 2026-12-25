@@ -236,3 +236,36 @@ func TestRunBatchesUsesUpdatedConcurrency(t *testing.T) {
 		t.Fatalf("original Concurrency = %d, want 3", original.opts.Concurrency)
 	}
 }
+
+// TestRunBatchesLegacyFillsStageAndRetryable proves the single-round RunBatches
+// keeps its contract (no retry, same failure list) and that its failures carry
+// Stage/Retryable: a 429 at submission is a retryable submit failure, a
+// rejected batch is a terminal submit failure.
+func TestRunBatchesLegacyFillsStageAndRetryable(t *testing.T) {
+	srv, calls := scriptedSubmitServer(t, []submitStep{
+		{status: http.StatusTooManyRequests, body: rateLimitedBody},
+		{status: http.StatusBadRequest, body: `{"code":"VALIDATION"}`},
+	})
+	clk := newFakeClock()
+	// MaxRateWait 1ns turns the inline 429 into a RATE_LIMITED submit failure.
+	c := newTimedClient(t, srv.URL, srv.Client(), clk, &fakeSleeper{clock: clk}, Options{Concurrency: 1, MaxRateWait: time.Nanosecond})
+
+	results, err := c.RunBatches(context.Background(), batchesWithIndexes(1, 2), testMeta(), nil)
+	if results != nil {
+		t.Fatalf("results = %v, want nil when none completed", results)
+	}
+	var runErr *domain.BatchRunError
+	if !errors.As(err, &runErr) || len(runErr.Failures) != 2 {
+		t.Fatalf("error = %v, want BatchRunError with two failures", err)
+	}
+	first, second := runErr.Failures[0], runErr.Failures[1]
+	if first.BatchIndex != 1 || first.Stage != stageSubmit || !first.Retryable || first.Code != "RATE_LIMITED" {
+		t.Fatalf("first failure = %+v, want batch 1 submit RATE_LIMITED retryable", first)
+	}
+	if second.BatchIndex != 2 || second.Stage != stageSubmit || second.Retryable || second.Code != "BATCH_REJECTED" {
+		t.Fatalf("second failure = %+v, want batch 2 submit BATCH_REJECTED terminal", second)
+	}
+	if got := calls(); got != 2 {
+		t.Fatalf("POST calls = %d, want 2: legacy RunBatches must not retry", got)
+	}
+}

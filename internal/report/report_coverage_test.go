@@ -203,7 +203,7 @@ func TestNotEvaluatedRenderedAndNeverNullInJSON(t *testing.T) {
 	}, domain.ReportMetadata{})
 
 	md := renderMarkdown(t, RenderOptions{}, report)
-	if !strings.Contains(md, "### Not evaluated (infrastructure not sent)") ||
+	if !strings.Contains(md, "### Not evaluated (infrastructure and config not sent)") ||
 		!strings.Contains(md, ".github/workflows/ci.yml") {
 		t.Fatalf("markdown missing notEvaluated section:\n%s", md)
 	}

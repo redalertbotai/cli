@@ -232,7 +232,10 @@ func writeBlock(b *strings.Builder, label, text string) {
 
 func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFailure, ac *domain.AnalysisCoverage, text *reportCatalog) {
 	b.WriteString(text.terminalCoverage + "\n")
-	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalFiles, c.FilesScanned)
+	inScope, analyzed := coverageFileCounts(c)
+	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.coverageInScope+":", inScope)
+	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.coverageAnalyzed+":", analyzed)
+	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.coverageContextFiles+":", c.ContextFiles)
 	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalManifests, c.ManifestsScanned)
 	fmt.Fprintf(b, "  %-*s%s\n", text.terminalCoverageWidth, text.terminalBatches, batchCoverageSummary(c, errs, text))
 
@@ -244,6 +247,8 @@ func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFai
 	}
 
 	writeTerminalNotEvaluated(b, c.NotEvaluated, text)
+	writeTerminalFailedBatchFiles(b, c.FailedBatchFiles, text)
+	writeTerminalContextOmitted(b, c.ContextOmitted, text)
 
 	if len(errs) > 0 {
 		fmt.Fprintf(b, "  %s\n", text.terminalFailures)
@@ -280,6 +285,30 @@ func writeTerminalNotEvaluated(b *strings.Builder, notEvaluated []domain.Skipped
 	}
 	fmt.Fprintf(b, "  %s: %d\n", text.coverageNotEvaluatedTitle, len(notEvaluated))
 	writeTerminalSkippedGroups(b, notEvaluated, text)
+}
+
+// writeTerminalFailedBatchFiles lists primary files of failed batches.
+func writeTerminalFailedBatchFiles(b *strings.Builder, paths []string, text *reportCatalog) {
+	if len(paths) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "  %s: %d\n", text.coverageFailedTitle, len(paths))
+	shown, more := capPaths(paths)
+	for _, p := range shown {
+		fmt.Fprintf(b, "      - %s\n", terminalSafe(p))
+	}
+	if more > 0 {
+		fmt.Fprintf(b, "      %s\n", fmt.Sprintf(text.skippedMoreFmt, more))
+	}
+}
+
+// writeTerminalContextOmitted lists context candidates left out by the budget.
+func writeTerminalContextOmitted(b *strings.Builder, omitted []domain.SkippedFile, text *reportCatalog) {
+	if len(omitted) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "  %s: %d\n", text.coverageContextOmitTitle, len(omitted))
+	writeTerminalSkippedGroups(b, omitted, text)
 }
 
 // writeTerminalAnalysisCoverage renders knowledge, SCA and diagnostics counters.

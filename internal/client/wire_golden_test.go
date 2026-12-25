@@ -190,3 +190,85 @@ func TestWireGoldenRenamedTagIsDetected(t *testing.T) {
 		t.Fatal("ecosystem survived a renamed key: the wire tag is not json:\"ecosystem\"")
 	}
 }
+
+// TestWireGoldenContextFlagSerializedOnlyWhenTrue proves that files[].context
+// is omitted for primary files and legacy payloads, and appears as
+// "context":true only on context copies, in the documented field order.
+func TestWireGoldenContextFlagSerializedOnlyWhenTrue(t *testing.T) {
+	batch := domain.AnalysisBatch{
+		Index: 1, Total: 1,
+		Files: []domain.BatchFile{
+			{Path: "src/a.go", Language: "go", Role: domain.RoleService, Content: []byte("A"), Symbols: []string{"A"}, Imports: []string{"x"}},
+			{Path: "src/mw.go", Language: "go", Role: domain.RoleService, Content: []byte("M"), Symbols: []string{"M"}, Imports: []string{"x"}, Context: true},
+		},
+	}
+	raw, err := json.Marshal(requestFrom(batch, testMeta()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(raw)
+	if got := strings.Count(body, `"context":true`); got != 1 {
+		t.Fatalf("context:true occurrences = %d, want 1 (only the context copy): %s", got, body)
+	}
+	if strings.Contains(body, `"context":false`) {
+		t.Fatalf("context:false must be omitted: %s", body)
+	}
+	wantCopy := `{"path":"src/mw.go","language":"go","role":"service","content":"M","symbols":["M"],"imports":["x"],"context":true}`
+	if !strings.Contains(body, wantCopy) {
+		t.Fatalf("context copy JSON = %s, want substring %s", body, wantCopy)
+	}
+	wantPrimary := `{"path":"src/a.go","language":"go","role":"service","content":"A","symbols":["A"],"imports":["x"]}`
+	if !strings.Contains(body, wantPrimary) {
+		t.Fatalf("primary JSON changed = %s, want substring %s", body, wantPrimary)
+	}
+}
+
+// TestWireGoldenWithoutContextIsByteIdenticalToLegacy proves a batch with no
+// context copies marshals to the exact bytes of the pre-context wire struct.
+func TestWireGoldenWithoutContextIsByteIdenticalToLegacy(t *testing.T) {
+	type legacyFileWire struct {
+		Path     string   `json:"path"`
+		Language string   `json:"language"`
+		Role     string   `json:"role"`
+		Content  string   `json:"content"`
+		Symbols  []string `json:"symbols,omitempty"`
+		Imports  []string `json:"imports,omitempty"`
+	}
+	batch := domain.AnalysisBatch{
+		Index: 1, Total: 1,
+		Files: []domain.BatchFile{
+			{Path: "src/a.go", Language: "go", Role: domain.RoleEntrypoint, Content: []byte("A"), Symbols: []string{"A"}, Imports: []string{"x"}},
+		},
+	}
+	got, err := json.Marshal(requestFrom(batch, testMeta()).Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal([]legacyFileWire{{
+		Path: "src/a.go", Language: "go", Role: "entrypoint", Content: "A",
+		Symbols: []string{"A"}, Imports: []string{"x"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("payload without context is not byte-identical to legacy:\n got %s\nwant %s", got, want)
+	}
+}
+
+// TestWireMetadataStringExcludesContextContent proves String() reports counts
+// only, never context content, symbols, imports or the context flag.
+func TestWireMetadataStringExcludesContextContent(t *testing.T) {
+	batch := domain.AnalysisBatch{
+		Index: 1, Total: 1,
+		Files: []domain.BatchFile{
+			{Path: "src/mw.go", Language: "go", Role: domain.RoleService, Content: []byte("CONTEXT_SECRET_MARKER"), Symbols: []string{"SYM_MARKER"}, Imports: []string{"IMP_MARKER"}, Context: true},
+		},
+	}
+	out := requestFrom(batch, testMeta()).String()
+	for _, marker := range []string{"CONTEXT_SECRET_MARKER", "SYM_MARKER", "IMP_MARKER", "context"} {
+		if strings.Contains(out, marker) {
+			t.Fatalf("String() leaks %q: %s", marker, out)
+		}
+	}
+}

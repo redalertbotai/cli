@@ -6,8 +6,9 @@ import (
 	"github.com/redalertbotai/cli/internal/domain"
 )
 
-// extractJava collects import declarations, public types and methods, and
-// Spring stereotype annotations that determine the file role.
+// extractJava collects import declarations, public types and methods, Spring
+// stereotype annotations that determine the file role, annotation names and
+// literal route strings.
 func extractJava(root *sitter.Node, content []byte) fileFacts {
 	var f fileFacts
 	walk(root, func(n *sitter.Node) {
@@ -25,7 +26,15 @@ func extractJava(root *sitter.Node, content []byte) fileFacts {
 				f.symbols = append(f.symbols, name)
 			}
 		case "marker_annotation", "annotation":
-			f.roles = append(f.roles, javaAnnotationRole(fieldText(n, "name", content)))
+			name := annotationSimpleName(fieldText(n, "name", content))
+			f.roles = append(f.roles, javaAnnotationRole(name))
+			if name != "" {
+				f.annotations = append(f.annotations, name)
+			}
+		case "string_literal":
+			if r := routeLiteral(n.Content(content)); r != "" {
+				f.routeHints = append(f.routeHints, r)
+			}
 		}
 	})
 	return f

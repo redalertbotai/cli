@@ -50,24 +50,41 @@ type BatchResult struct {
 }
 
 // BatchFailure records a batch that did not complete successfully.
+//
+// Stage is "prepare", "submit" or "poll" (empty for legacy failures). Retryable is
+// true only for submissions that never got an analysisUuid and failed transiently.
 type BatchFailure struct {
 	BatchIndex   int
 	AnalysisUUID string
 	Code         string
 	Message      string
+	Stage        string
+	Retryable    bool
 }
 
 // Coverage summarizes how much of the planned workspace was analyzed.
+//
+// FilesScanned is kept for compatibility and is an alias of FilesAnalyzed.
+// FilesInScope counts primary source files in scope (SourceFile with ContextOnly false).
+// FilesAnalyzed counts distinct primary files of completed batches.
+// FailedBatchFiles lists, sorted and unique, the primary files of failed batches.
+// ContextFiles counts distinct paths sent as context (Context == true) in completed batches.
 type Coverage struct {
 	FilesScanned     int
+	FilesInScope     int
+	FilesAnalyzed    int
 	ManifestsScanned int
 	TotalBatches     int
 	CompletedBatches int
 	FailedBatches    int
+	FailedBatchFiles []string
+	ContextFiles     int
 	Skipped          []SkippedFile
 	// NotEvaluated lists infrastructure paths that were intentionally not sent
 	// for analysis (see SkipReasonNotEvaluated), ordered by Path.
 	NotEvaluated []SkippedFile
+	// ContextOmitted lists context candidates that did not fit the context budget, ordered by Path.
+	ContextOmitted []SkippedFile
 }
 
 // RawAnalysisResult aggregates every completed batch of a scan, plus the

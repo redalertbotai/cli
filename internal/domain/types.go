@@ -33,17 +33,27 @@ const (
 	// SkipReasonNotEvaluated marks an infrastructure path that was not sent for
 	// analysis by default. It is reported in coverage, never silently dropped.
 	SkipReasonNotEvaluated = "not_evaluated"
+	// SkipReasonContextBudget marks a context candidate (or project doc) that did not fit
+	// the per-batch context budget or the docs byte limit. It is reported, never silently dropped.
+	SkipReasonContextBudget = "context_budget_exceeded"
 )
 
 // Stack identifies a detected technology stack, for example "go" or "java-spring".
 type Stack string
 
 // SourceFile is a source code file eligible for analysis.
+//
+// ContextConfig marks a curated configuration/wiring file: it is primary (analyzed
+// in its own batch) and also a transversal context candidate.
+// ContextOnly marks project documentation: it is never primary and never produces
+// findings; it is sent only as context (files[].context=true).
 type SourceFile struct {
-	Path      string
-	Language  string
-	SizeBytes int64
-	Content   []byte
+	Path          string
+	Language      string
+	SizeBytes     int64
+	Content       []byte
+	ContextConfig bool
+	ContextOnly   bool
 }
 
 // ManifestFile is a dependency manifest used for SCA.

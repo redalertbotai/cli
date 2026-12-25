@@ -1,0 +1,9 @@
+{
+  "name": "shop-node-fixture",
+  "version": "0.0.1",
+  "private": true,
+  "main": "src/server.js",
+  "dependencies": {
+    "express": "4.19.2"
+  }
+}

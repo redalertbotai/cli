@@ -949,3 +949,33 @@ func TestScanOnlineMaxBatchCharsEnvAndFlagClamp(t *testing.T) {
 		}
 	})
 }
+
+// TestScanOnlineContextFlagsAndRetryWireSubmit verifies the submit path honours
+// the context flags and the retry round count: the scan completes with one
+// accepted analysis per batch and no resubmission, and an out-of-range
+// --retry-failed-batches makes no analysis POST at all.
+func TestScanOnlineContextFlagsAndRetryWireSubmit(t *testing.T) {
+	srv, posts := newTestServer(t, `{"file":"pkg1/x.go","severity":"LOW","title":"t","description":"d","fingerprint":"fp-ctx"}`)
+	root := writeOnlineWorkspace(t, map[string]string{
+		"pkg1/x.go":       "package p1\n",
+		"config/app.yaml": "level: info\n",
+	})
+	deps := depsFor(t, srv, "test-key", false)
+
+	run := execScanOnline(t, deps, "--path", root, "--no-context-config", "--include-project-docs", "--retry-failed-batches", "2", "--fail-on", "none", "--yes")
+	if run.err != nil {
+		t.Fatalf("submit with context flags failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	if posts.Load() < 1 {
+		t.Fatalf("expected at least one analysis submission, got %d", posts.Load())
+	}
+
+	before := posts.Load()
+	bad := execScanOnline(t, deps, "--path", root, "--retry-failed-batches", "4", "--yes")
+	if bad.err == nil || bad.err.Error() != "--retry-failed-batches must be between 0 and 3" {
+		t.Fatalf("expected range validation error, got %v", bad.err)
+	}
+	if posts.Load() != before {
+		t.Fatalf("out-of-range --retry-failed-batches must not submit (posts %d -> %d)", before, posts.Load())
+	}
+}

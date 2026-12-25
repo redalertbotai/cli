@@ -25,6 +25,7 @@ import (
 
 	"github.com/redalertbotai/cli/internal/domain"
 	"github.com/redalertbotai/cli/internal/slicer/ast"
+	"github.com/redalertbotai/cli/internal/slicer/crosscut"
 	"github.com/redalertbotai/cli/internal/slicer/graph"
 	"github.com/redalertbotai/cli/internal/slicer/packer"
 )
@@ -87,6 +88,29 @@ func Build(ctx context.Context, res domain.ScanResult, opts PackOptions) (Sliced
 		if err := ctx.Err(); err != nil {
 			return Sliced{}, fmt.Errorf("slice workspace: %w", err)
 		}
+		if f.ContextOnly {
+			// Project documentation is transversal context only: it has no
+			// symbols or imports and is never part of the import graph.
+			metas[f.Path] = domain.FileMetadata{Role: domain.RoleConfig, ContextKind: domain.ContextKindDocs}
+			continue
+		}
+		if f.ContextConfig {
+			// Curated configuration is primary (analyzed in its own batch) and
+			// also a context candidate. It keeps symbols/imports when its language
+			// has a parser; otherwise its metadata stays empty.
+			var meta domain.FileMetadata
+			if parser != nil && hasParser(f.Language) {
+				if m, err := parser.Extract(f.Path, f.Content); err == nil {
+					meta = m
+				} else {
+					logger.Warn("config extraction failed; using empty metadata", "path", f.Path, "language", f.Language)
+				}
+			}
+			meta.Role = domain.RoleConfig
+			meta.ContextKind = domain.ContextKindConfig
+			metas[f.Path] = meta
+			continue
+		}
 		if isInfraLanguage(f.Language) {
 			// Infrastructure files are configuration: they get a fixed config
 			// role and no metadata, and are never parsed by Tree-sitter.
@@ -98,6 +122,7 @@ func Build(ctx context.Context, res domain.ScanResult, opts PackOptions) (Sliced
 			logger.Warn("file extraction failed; using shared fallback", "path", f.Path, "language", f.Language)
 			meta = domain.FileMetadata{Role: domain.RoleShared}
 		}
+		meta.ContextKind = crosscut.Classify(f.Path, f.Language, meta)
 		metas[f.Path] = meta
 	}
 	parseMS := time.Since(start).Milliseconds()
@@ -110,7 +135,14 @@ func Build(ctx context.Context, res domain.ScanResult, opts PackOptions) (Sliced
 		return Sliced{}, fmt.Errorf("slice workspace: %w", err)
 	}
 
-	g := graph.Build(res.Files, metas, opt)
+	// Only primary files enter the import graph; documentation is context only.
+	primaries := make([]domain.SourceFile, 0, len(res.Files))
+	for _, f := range res.Files {
+		if !f.ContextOnly {
+			primaries = append(primaries, f)
+		}
+	}
+	g := graph.Build(primaries, metas, opt)
 	logger.Debug("slicer graph built",
 		"files", len(g.Paths()),
 		"parse_ms", parseMS,
@@ -228,6 +260,17 @@ func resolveGraphOptions(root string, manifests []domain.ManifestFile) (graph.Op
 	}
 	opt.BaseURL, opt.Paths = ast.LoadTSAliases(raw)
 	return opt, nil
+}
+
+// hasParser reports whether language has a Tree-sitter grammar in the AST layer.
+// Languages without a grammar still receive a config role and empty metadata.
+func hasParser(language string) bool {
+	switch strings.ToLower(language) {
+	case "go", "java", "python", "typescript", "javascript", "tsx", "jsx":
+		return true
+	default:
+		return false
+	}
 }
 
 // isInfraLanguage reports whether language is an infrastructure/configuration

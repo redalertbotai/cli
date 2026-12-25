@@ -98,7 +98,7 @@ func TestBuildCoverageNotEvaluatedSortedAndSeparateFromSkipped(t *testing.T) {
 		},
 		Skipped: []domain.SkippedFile{{Path: "big.bin", Reason: domain.SkipReasonOversized}},
 	}
-	got := buildCoverage(result, domain.BatchPlan{}, nil)
+	got := buildCoverage(result, domain.BatchPlan{}, nil, nil)
 
 	wantNotEvaluated := []domain.SkippedFile{
 		{Path: ".github/workflows/ci.yml", Reason: domain.SkipReasonNotEvaluated},
@@ -117,7 +117,7 @@ func TestBuildCoverageNotEvaluatedSortedAndSeparateFromSkipped(t *testing.T) {
 // TestBuildCoverageNotEvaluatedEmptyIsNonNil keeps NotEvaluated non-nil so the
 // JSON report always renders an array.
 func TestBuildCoverageNotEvaluatedEmptyIsNonNil(t *testing.T) {
-	got := buildCoverage(domain.ScanResult{}, domain.BatchPlan{}, nil)
+	got := buildCoverage(domain.ScanResult{}, domain.BatchPlan{}, nil, nil)
 	if got.NotEvaluated == nil || len(got.NotEvaluated) != 0 {
 		t.Fatalf("NotEvaluated = %#v, want empty non-nil slice", got.NotEvaluated)
 	}

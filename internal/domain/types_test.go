@@ -18,3 +18,14 @@ func TestScanResultCarriesNotEvaluated(t *testing.T) {
 		t.Fatal("NotEvaluated entries must keep their reason")
 	}
 }
+
+func TestSourceFileCarriesContextFlags(t *testing.T) {
+	cfg := SourceFile{Path: "application.yaml", ContextConfig: true}
+	docs := SourceFile{Path: "README.md", ContextOnly: true}
+	if !cfg.ContextConfig || cfg.ContextOnly {
+		t.Fatalf("config flags wrong: %+v", cfg)
+	}
+	if !docs.ContextOnly || docs.ContextConfig {
+		t.Fatalf("docs flags wrong: %+v", docs)
+	}
+}

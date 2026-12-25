@@ -37,7 +37,7 @@ func (p *WorkerPool) Run(ctx context.Context, batches []domain.AnalysisBatch, me
 
 // RunBatches submits every batch with meta, polls each accepted analysis to a
 // terminal state, and returns the results of the batches that completed,
-// ordered by BatchIndex.
+// ordered by BatchIndex. It is RunBatchesWithRetry with no retry round.
 //
 // Each batch runs in its own goroutine under errgroup.WithContext with
 // SetLimit(Concurrency). Submit is retried through doWithRetry; Poll retries its
@@ -52,83 +52,111 @@ func (p *WorkerPool) Run(ctx context.Context, batches []domain.AnalysisBatch, me
 // batches after each success. The caller owns progress and must keep receiving
 // until RunBatches returns; RunBatches never closes it.
 func (c *Client) RunBatches(ctx context.Context, batches []domain.AnalysisBatch, meta RequestMeta, progress chan<- int) ([]domain.BatchResult, error) {
-	results := make([]domain.BatchResult, len(batches))
+	return c.runBatchesRound(ctx, batches, meta, progress, newSubmissionGate(effectiveConcurrency(c.opts.Concurrency), c.opts.Clock, c.opts.Sleeper), &runProgress{})
+}
+
+// RunBatchesWithRetry runs RunBatches and then up to retryRounds extra rounds
+// for batches whose submission failed transiently and that never received an
+// analysisUuid. Round 0 submits every batch. A later round submits only the
+// failures marked Retryable with an empty AnalysisUUID; a batch that was
+// accepted and then failed while polling is never resubmitted, so quota is not
+// charged twice. A retry success replaces the earlier failure, and a retry
+// failure replaces the earlier one. The submission gate and the progress count
+// are shared across rounds: a Retry-After cooldown learned in one round delays
+// the next, and progress is sent only on success and never decreases.
+//
+// retryRounds <= 0 runs a single round, which is identical to RunBatches. The
+// returned error is nil or a *domain.BatchRunError with the final failures.
+func (c *Client) RunBatchesWithRetry(ctx context.Context, batches []domain.AnalysisBatch, meta RequestMeta, progress chan<- int, retryRounds int) ([]domain.BatchResult, error) {
 	if len(batches) == 0 {
-		return results, nil
+		return []domain.BatchResult{}, nil
 	}
-
-	type outcome struct {
-		result  domain.BatchResult
-		failure domain.BatchFailure
-		cause   error
-		failed  bool
+	if retryRounds < 0 {
+		retryRounds = 0
 	}
-	outcomes := make([]outcome, len(batches))
-
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(effectiveConcurrency(c.opts.Concurrency))
-	// One gate per run: cooldown and the concurrency limit learned from 429
-	// responses are shared by every batch of this run.
 	gate := newSubmissionGate(effectiveConcurrency(c.opts.Concurrency), c.opts.Clock, c.opts.Sleeper)
+	counter := &runProgress{}
 
-	var progressMu sync.Mutex
-	done := 0
+	// Current state, keyed by batch position in the input slice.
+	resultsByPos := make(map[int]domain.BatchResult)
+	failuresByPos := make(map[int]retryFailure)
 
-	for i, batch := range batches {
-		g.Go(func() error {
-			result, uuid, err := c.runBatch(gctx, gate, batch, meta)
-			if err != nil {
-				outcomes[i] = outcome{
-					failure: batchFailure(batch.Index, uuid, err),
-					cause:   fmt.Errorf("batch %d: %w", batch.Index, err),
-					failed:  true,
-				}
-				return nil
-			}
-			outcomes[i] = outcome{result: result}
-
-			if progress != nil {
-				progressMu.Lock()
-				defer progressMu.Unlock()
-				done++
-				select {
-				case progress <- done:
-				case <-gctx.Done():
-					// Progress is best effort; the batch itself already completed.
-				}
-			}
-			return nil
-		})
+	pending := make([]domain.AnalysisBatch, len(batches))
+	copy(pending, batches)
+	positions := make([]int, len(batches))
+	for i := range positions {
+		positions[i] = i
 	}
 
-	_ = g.Wait()
-
-	completed := make([]domain.BatchResult, 0, len(batches))
-	type failureEntry struct {
-		failure domain.BatchFailure
-		cause   error
-	}
-	var failures []failureEntry
-	for _, o := range outcomes {
-		if o.failed {
-			failures = append(failures, failureEntry{failure: o.failure, cause: o.cause})
-			continue
+	for round := 0; round <= retryRounds; round++ {
+		if len(pending) == 0 {
+			break
 		}
-		completed = append(completed, o.result)
+		roundOutcomes := c.runBatchesRoundOutcomes(ctx, pending, meta, progress, gate, counter)
+
+		var nextPending []domain.AnalysisBatch
+		var nextPositions []int
+		for k, o := range roundOutcomes {
+			pos := positions[k]
+			if !o.failed {
+				resultsByPos[pos] = o.result
+				delete(failuresByPos, pos)
+				continue
+			}
+			failuresByPos[pos] = retryFailure{failure: o.failure, cause: o.cause}
+			if o.failure.Retryable && o.failure.AnalysisUUID == "" && round < retryRounds {
+				nextPending = append(nextPending, pending[k])
+				nextPositions = append(nextPositions, pos)
+			}
+		}
+		pending = nextPending
+		positions = nextPositions
+	}
+
+	return collectRoundResults(len(batches), resultsByPos, failuresByPos)
+}
+
+// retryFailure is the latest failure recorded for one batch position.
+type retryFailure struct {
+	failure domain.BatchFailure
+	cause   error
+}
+
+// runProgress counts successfully completed batches across rounds. It is safe
+// for concurrent use by the workers of one round.
+type runProgress struct {
+	mu   sync.Mutex
+	done int
+}
+
+// collectRoundResults builds the final return value: completed results ordered
+// by BatchIndex, plus a BatchRunError with the remaining failures ordered by
+// BatchIndex (nil when none). Only the outcome of the last state is returned.
+func collectRoundResults(total int, resultsByPos map[int]domain.BatchResult, failuresByPos map[int]retryFailure) ([]domain.BatchResult, error) {
+	completed := make([]domain.BatchResult, 0, total)
+	for pos := 0; pos < total; pos++ {
+		if r, ok := resultsByPos[pos]; ok {
+			completed = append(completed, r)
+		}
 	}
 	sort.SliceStable(completed, func(a, b int) bool {
 		return completed[a].BatchIndex < completed[b].BatchIndex
 	})
-	if len(failures) == 0 {
+
+	if len(failuresByPos) == 0 {
 		return completed, nil
 	}
-
-	sort.SliceStable(failures, func(a, b int) bool {
-		return failures[a].failure.BatchIndex < failures[b].failure.BatchIndex
+	positions := make([]int, 0, len(failuresByPos))
+	for pos := range failuresByPos {
+		positions = append(positions, pos)
+	}
+	sort.Slice(positions, func(a, b int) bool {
+		return failuresByPos[positions[a]].failure.BatchIndex < failuresByPos[positions[b]].failure.BatchIndex
 	})
-	failureList := make([]domain.BatchFailure, 0, len(failures))
-	causes := make([]error, 0, len(failures))
-	for _, f := range failures {
+	failureList := make([]domain.BatchFailure, 0, len(positions))
+	causes := make([]error, 0, len(positions))
+	for _, pos := range positions {
+		f := failuresByPos[pos]
 		failureList = append(failureList, f.failure)
 		causes = append(causes, f.cause)
 	}
@@ -139,28 +167,108 @@ func (c *Client) RunBatches(ctx context.Context, batches []domain.AnalysisBatch,
 	return completed, runErr
 }
 
+// runBatchesRound submits and polls batches with a shared gate and a shared
+// progress counter, then returns the completed results and a BatchRunError for
+// the failures of this round. It is the single-round core used by RunBatches.
+func (c *Client) runBatchesRound(ctx context.Context, batches []domain.AnalysisBatch, meta RequestMeta, progress chan<- int, gate *submissionGate, counter *runProgress) ([]domain.BatchResult, error) {
+	if len(batches) == 0 {
+		return []domain.BatchResult{}, nil
+	}
+	outcomes := c.runBatchesRoundOutcomes(ctx, batches, meta, progress, gate, counter)
+
+	resultsByPos := make(map[int]domain.BatchResult)
+	failuresByPos := make(map[int]retryFailure)
+	for k, o := range outcomes {
+		if o.failed {
+			failuresByPos[k] = retryFailure{failure: o.failure, cause: o.cause}
+			continue
+		}
+		resultsByPos[k] = o.result
+	}
+	return collectRoundResults(len(batches), resultsByPos, failuresByPos)
+}
+
+// batchOutcome is the outcome of one batch within a round.
+type batchOutcome struct {
+	result  domain.BatchResult
+	failure domain.BatchFailure
+	cause   error
+	failed  bool
+}
+
+// runBatchesRoundOutcomes runs one round and returns one outcome per input
+// batch, in input order. Each batch runs in its own goroutine under
+// errgroup.WithContext with SetLimit(Concurrency); a failure never cancels the
+// other batches. Progress is sent only on success, with the cumulative count
+// held in counter, and the call does not return until every goroutine finished.
+func (c *Client) runBatchesRoundOutcomes(ctx context.Context, batches []domain.AnalysisBatch, meta RequestMeta, progress chan<- int, gate *submissionGate, counter *runProgress) []batchOutcome {
+	outcomes := make([]batchOutcome, len(batches))
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(effectiveConcurrency(c.opts.Concurrency))
+
+	for i, batch := range batches {
+		g.Go(func() error {
+			result, uuid, stage, err := c.runBatch(gctx, gate, batch, meta)
+			if err != nil {
+				outcomes[i] = batchOutcome{
+					failure: batchFailure(batch.Index, uuid, err, stage),
+					cause:   fmt.Errorf("batch %d: %w", batch.Index, err),
+					failed:  true,
+				}
+				return nil
+			}
+			outcomes[i] = batchOutcome{result: result}
+
+			if progress != nil {
+				counter.mu.Lock()
+				defer counter.mu.Unlock()
+				counter.done++
+				select {
+				case progress <- counter.done:
+				case <-gctx.Done():
+					// Progress is best effort; the batch itself already completed.
+				}
+			}
+			return nil
+		})
+	}
+
+	_ = g.Wait()
+	return outcomes
+}
+
+// Failure stages recorded on domain.BatchFailure.Stage.
+const (
+	stagePrepare = "prepare"
+	stageSubmit  = "submit"
+	stagePoll    = "poll"
+)
+
 // runBatch submits one batch and polls it to a terminal state. The returned
 // result has BatchIndex set to batch.Index; uuid is the accepted analysis UUID
 // when submission succeeded, so failures can still be linked to the analysis.
-func (c *Client) runBatch(ctx context.Context, gate *submissionGate, batch domain.AnalysisBatch, meta RequestMeta) (domain.BatchResult, string, error) {
+// stage names the step that failed ("prepare", "submit" or "poll") and is empty
+// on success.
+func (c *Client) runBatch(ctx context.Context, gate *submissionGate, batch domain.AnalysisBatch, meta RequestMeta) (domain.BatchResult, string, string, error) {
 	// The payload is serialized, size-checked and compressed once here; every
 	// attempt reuses the same buffer.
 	payload, err := c.encodePayload(batch, meta)
 	if err != nil {
-		return domain.BatchResult{}, "", fmt.Errorf("submit: submit analysis batch %d: %w", batch.Index, err)
+		return domain.BatchResult{}, "", stagePrepare, fmt.Errorf("submit: submit analysis batch %d: %w", batch.Index, err)
 	}
 
 	ack, err := c.submitWithGate(ctx, gate, batch.Index, payload)
 	if err != nil {
-		return domain.BatchResult{}, "", fmt.Errorf("submit: %w", err)
+		return domain.BatchResult{}, "", stageSubmit, fmt.Errorf("submit: %w", err)
 	}
 
 	result, err := c.Poll(ctx, ack)
 	if err != nil {
-		return domain.BatchResult{}, ack.AnalysisUUID, err
+		return domain.BatchResult{}, ack.AnalysisUUID, stagePoll, err
 	}
 	result.BatchIndex = batch.Index
-	return result, ack.AnalysisUUID, nil
+	return result, ack.AnalysisUUID, "", nil
 }
 
 // submitWithGate sends one prepared payload through the shared submission gate.
@@ -212,13 +320,17 @@ func (c *Client) submitWithGate(ctx context.Context, gate *submissionGate, batch
 
 // batchFailure converts a batch error into the structured failure recorded in
 // reports and coverage. Backend FAILED error codes (MCP_REJECTED, MCP_TIMEOUT,
-// ...) are preserved verbatim.
-func batchFailure(index int, uuid string, err error) domain.BatchFailure {
+// ...) are preserved verbatim. stage is "prepare", "submit" or "poll". Retryable
+// is true only for a submission failure without an analysisUuid whose error is
+// transient (see isRetryableSubmissionError).
+func batchFailure(index int, uuid string, err error, stage string) domain.BatchFailure {
 	return domain.BatchFailure{
 		BatchIndex:   index,
 		AnalysisUUID: uuid,
 		Code:         batchFailureCode(err),
 		Message:      err.Error(),
+		Stage:        stage,
+		Retryable:    stage == stageSubmit && uuid == "" && isRetryableSubmissionError(err),
 	}
 }
 

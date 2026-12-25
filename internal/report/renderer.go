@@ -120,6 +120,8 @@ func redactReport(r domain.ConsolidatedReport, redactor *domain.Redactor) domain
 
 	r.Coverage.Skipped = redactSkipped(r.Coverage.Skipped, redact)
 	r.Coverage.NotEvaluated = redactSkipped(r.Coverage.NotEvaluated, redact)
+	r.Coverage.ContextOmitted = redactSkipped(r.Coverage.ContextOmitted, redact)
+	r.Coverage.FailedBatchFiles = redactStrings(r.Coverage.FailedBatchFiles, redact)
 	r.AnalysisCoverage = redactAnalysisCoverage(r.AnalysisCoverage, redact)
 
 	r.Findings = findings
@@ -170,4 +172,19 @@ func redactStrings(in []string, redact func(string) string) []string {
 		out[i] = redact(s)
 	}
 	return out
+}
+
+// coverageFileCounts returns the in-scope and analyzed primary file counts.
+// Legacy producers fill only FilesScanned, which then stands for the analyzed
+// count; the in-scope count falls back to the analyzed count when absent.
+func coverageFileCounts(c domain.Coverage) (inScope, analyzed int) {
+	analyzed = c.FilesAnalyzed
+	if analyzed == 0 {
+		analyzed = c.FilesScanned
+	}
+	inScope = c.FilesInScope
+	if inScope == 0 {
+		inScope = analyzed
+	}
+	return inScope, analyzed
 }

@@ -43,10 +43,11 @@ pipeline and then exits:
 workspace / git diff
   └─► scanner   walk files, apply ignore rules and the sensitive blocklist,
                 detect stacks and manifests
-  └─► slicer    extract imports and symbols (Tree-sitter), resolve in-repo
-                imports, pack cohesive batches under the payload budget
+  └─► slicer    extract imports and symbols (Tree-sitter), assign roles,
+                detect transversal controls, resolve in-repo imports, pack
+                cohesive batches and inject budget-aware context
   └─► client    authenticate, submit batches (bounded concurrency, Retry-After
-                aware), poll to terminal state
+                aware), retry unaccepted submissions, poll to terminal state
   └─► report    deduplicate by fingerprint, merge code and SCA findings,
                 render the report, apply the --fail-on gate
 ```
@@ -305,6 +306,9 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--poll-timeout` | `360s` | Maximum time to wait for each batch analysis per phase: once while it is queued and, separately, once while it is processing (each phase starts its own deadline). The default is a 30-second margin over the server's 330-second job timeout. Must be positive. |
 | `--max-rate-wait` | `5m` | Maximum total time to wait per batch for HTTP `429` rate-limit responses before that batch fails with `RATE_LIMITED`. Honors the `retryAfterSeconds` body field, then `Retry-After`. Quota exhaustion (`PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION`) is terminal and is never retried. Must be positive. |
 | `--include-infra` | `false` | Analyze curated infrastructure files: GitHub Actions workflows (`.github/workflows/**/*.yml|yaml`), `Dockerfile*`, `docker-compose*.yml|yaml`, `.goreleaser.yaml|yml`, and `scripts/**/*.sh|ps1`. Without the flag they are not sent and are listed as *not evaluated* in the coverage. The flag still obeys ignore rules, the sensitive-file blocklist, size limits and the batch budget. |
+| `--no-context-config` | `false` | Do not send curated configuration and wiring files (Spring `application*.y*ml`/`application*.properties`, `logback*.xml`, `next.config.*`, Python `settings*.py`/`config*.py`, and similar). Without the flag they are sent as primary files of role `config` and also offered as transversal context to other batches. With the flag they are listed as *not evaluated* and are never read. |
+| `--include-project-docs` | `false` | Send `README.md` and top-level `docs/*.md` as context-only files (`context: true`). They never produce findings and are capped at 32 KiB in total; files beyond the cap are skipped and reported with reason `context_budget_exceeded`. |
+| `--retry-failed-batches` | `1` | Extra submission rounds for batches whose submission failed transiently (`RATE_LIMITED`, `5xx`, transport timeout) before an analysis was accepted. Range `0`..`3`; any other value fails before any network request. `0` disables the retry. |
 | `--yes`, `-y` | `false` | Submit without the confirmation prompt. Without it, a plan with more than 5 batches requires an interactive terminal and an explicit confirmation; a non-interactive run fails before submitting anything. |
 | `--llm-base-url` | — | BYOK: base URL of your own LLM endpoint. |
 | `--llm-api-key` | — | BYOK: API key for your LLM endpoint. Kept in memory for the invocation; never persisted or logged. |
@@ -376,6 +380,74 @@ optional `lang` field of each analysis request.
 
 The `--fail-on` gate is applied after the report is written, so an `--out` file
 is available even when the command exits with code `2`.
+
+### Transversal context, retry and honest coverage
+
+Each batch is reviewed independently, so a control that protects a file (an
+authentication filter, an exception advice, a request middleware, a logging or
+server configuration) is often in a different batch from the file it protects.
+To reduce false "unprotected" findings, the scanner sends such controls as
+**context** to the other batches:
+
+1. **Role correction.** The `entrypoint` role is assigned from path segments
+   such as `/entrypoint/`, `/controller`, `/route` and `/handler`. The Java base
+   package (`.../api/...`) no longer makes every file an entrypoint, and a
+   file named like a filter, middleware, interceptor, guard or advice is not
+   promoted to `entrypoint` by its package path.
+2. **Crosscut detection.** Controls are recognized from framework contracts
+   present in the parsed metadata (for example `OncePerRequestFilter`,
+   `@ControllerAdvice`, Express or FastAPI middleware, Go middleware wrappers),
+   from annotations and decorators, and from path/name tokens such as `filter`,
+   `middleware`, `guard`, `advice` or `interceptor` when no stack is detected.
+   Test and fixture paths are never treated as context. Global controls are
+   preferred over route-scoped ones (files with literal route hints), followed
+   by configuration and documentation.
+3. **Budget-aware context injection.** Every batch that contains at least one
+   primary file may receive copies of control files, configuration files and
+   documentation that are primary in another batch. Each copy is marked
+   `context: true`. Context uses at most `min(32 KiB, 20% of the batch budget)`
+   and never causes a primary file to be truncated or dropped. Candidates that
+   do not fit are listed under *Context not included (budget)*.
+4. **Retry of unaccepted submissions.** After the first pass, batches whose
+   submission was not accepted (`RATE_LIMITED`, `5xx`, transport timeout) are
+   resubmitted up to `--retry-failed-batches` extra rounds, respecting
+   `Retry-After` and the shared submission gate. A batch that already returned
+   an `analysisUuid` is never resubmitted, so quota is not charged twice. Quota
+   exhaustion is terminal and is not retried.
+5. **Honest coverage.** The report separates files in scope, files analyzed
+   (primary files of completed batches), context files, and files of failed
+   batches, which are listed by path. `filesScanned` now reports analyzed files
+   only, so a failed batch can no longer inflate the count.
+
+Limits:
+
+| Item | Limit |
+|------|-------|
+| `--include-project-docs` total | 32 KiB (`DefaultProjectDocsMaxBytes`) |
+| Context per batch | `min(32 KiB, 20% of the effective batch budget)` |
+| `--retry-failed-batches` | `0`..`3` (default `1`) |
+
+#### Dry-run output
+
+`--dry-run` shows the same plan without any request. For each batch it prints
+the primary file count (`files=`), the context file count (`context=`), the
+manifests, the characters used against the budget, and each file with its role.
+Context entries are suffixed with `context: true` and show only their path and
+size. The coverage line reads `primary files X/Y in batches; context files Z
+distinct; manifests X/Y attached`, followed by the *Context omitted (budget)*
+paths and the *Not evaluated* list. No file content is printed.
+
+#### Rollout and retention
+
+- The payload is unchanged for scans without context: the `context` field is
+  omitted unless it is `true`, and the request is byte-identical to earlier
+  versions. An older API or MCP that does not know the field ignores it, and the
+  context files then arrive as ordinary files.
+- Use `--no-context-config` and omit `--include-project-docs` to restore the
+  previous file selection. Use `--retry-failed-batches 0` to disable retries.
+- Context files are held in memory for the single invocation only. Source code,
+  configuration values and documentation text are never written to disk, cached
+  or logged. Logs and reports show paths and counts only.
 
 ### Code slicing and batches
 

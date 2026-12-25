@@ -22,6 +22,7 @@ type testFileWire struct {
 	Content  string   `json:"content"`
 	Symbols  []string `json:"symbols,omitempty"`
 	Imports  []string `json:"imports,omitempty"`
+	Context  bool     `json:"context,omitempty"`
 }
 
 type testManifestWire struct {
@@ -48,6 +49,13 @@ func fileItemLen(t *testing.T, path string, role domain.FileRole, content []byte
 // normalized symbols and imports the packer sends with the file.
 func fileItemLenMeta(t *testing.T, path string, role domain.FileRole, content []byte, symbols, imports []string) int {
 	t.Helper()
+	return fileItemLenMetaCtx(t, path, role, content, symbols, imports, false)
+}
+
+// fileItemLenMetaCtx is fileItemLenMeta with the optional context flag, which
+// adds the ,"context":true member to the serialized item.
+func fileItemLenMetaCtx(t *testing.T, path string, role domain.FileRole, content []byte, symbols, imports []string, context bool) int {
+	t.Helper()
 	return jsonLen(t, testFileWire{
 		Path:     path,
 		Language: "typescript",
@@ -55,6 +63,7 @@ func fileItemLenMeta(t *testing.T, path string, role domain.FileRole, content []
 		Content:  string(content),
 		Symbols:  symbols,
 		Imports:  imports,
+		Context:  context,
 	})
 }
 
@@ -82,7 +91,7 @@ func batchCost(t *testing.T, b domain.AnalysisBatch) int {
 		if i > 0 {
 			total++
 		}
-		total += fileItemLenMeta(t, f.Path, f.Role, f.Content, f.Symbols, f.Imports)
+		total += fileItemLenMetaCtx(t, f.Path, f.Role, f.Content, f.Symbols, f.Imports, f.Context)
 	}
 	for i, m := range b.Manifests {
 		if i > 0 {

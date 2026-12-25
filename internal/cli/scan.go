@@ -44,6 +44,18 @@ const (
 	flagNoCompression   = "no-compression"
 	flagIncludeInfra    = "include-infra"
 	flagMaxRateWait     = "max-rate-wait"
+
+	flagNoContextConfig    = "no-context-config"
+	flagIncludeProjectDocs = "include-project-docs"
+	flagRetryFailedBatches = "retry-failed-batches"
+)
+
+const (
+	// minRetryFailedBatches and maxRetryFailedBatches bound --retry-failed-batches.
+	minRetryFailedBatches = 0
+	maxRetryFailedBatches = 3
+	// defaultRetryFailedBatches is the number of retry rounds for batches whose submission failed transiently.
+	defaultRetryFailedBatches = 1
 )
 
 const (
@@ -155,6 +167,9 @@ type scanFlags struct {
 	includeInfra       bool
 	yes                bool
 	noCompression      bool
+	noContextConfig    bool
+	includeProjectDocs bool
+	retryFailedBatches int
 }
 
 // newScanCommand returns the `scan` subcommand.
@@ -196,7 +211,9 @@ The API key is kept in memory for the invocation and is never persisted.`,
   redalert scan --fail-on high --concurrency 5
   redalert scan --diff origin/main --yes
   redalert scan --include-infra --dry-run
-  redalert scan --max-rate-wait 10m --yes
+  redalert scan --include-project-docs --dry-run
+  redalert scan --no-context-config --yes
+  redalert scan --max-rate-wait 10m --retry-failed-batches 2 --yes
   redalert scan --no-compression --yes`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -234,6 +251,9 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.BoolVar(&f.includeInfra, flagIncludeInfra, false, "analyze curated infrastructure files (CI workflows, Dockerfiles, compose, goreleaser, scripts); without it they are listed as not evaluated")
 	flags.BoolVarP(&f.yes, flagYes, "y", false, "submit without the confirmation prompt when the plan has more than 5 batches")
 	flags.BoolVar(&f.noCompression, flagNoCompression, false, "send analysis batches as plain JSON without gzip Content-Encoding (troubleshooting and staging smokes)")
+	flags.BoolVar(&f.noContextConfig, flagNoContextConfig, false, "do not send curated configuration and wiring files (application, logging, framework configs); they are listed as not evaluated")
+	flags.BoolVar(&f.includeProjectDocs, flagIncludeProjectDocs, false, "send README.md and top-level docs/*.md as context-only files (never produce findings), capped at 32 KiB")
+	flags.IntVar(&f.retryFailedBatches, flagRetryFailedBatches, defaultRetryFailedBatches, "extra submission rounds for batches that failed transiently before an analysis was accepted, from 0 to 3; accepted batches are never resubmitted")
 
 	cmd.MarkFlagsMutuallyExclusive(flagDiff, flagStaged)
 
@@ -287,12 +307,7 @@ func runScan(cmd *cobra.Command, deps scanDeps, f scanFlags) error {
 
 // runDryScan prints the offline batch plan without any network request.
 func runDryScan(cmd *cobra.Command, f scanFlags, scope domain.ScanScope, baseRef string) error {
-	result, err := scanner.Scan(cmd.Context(), scanner.ScanOptions{
-		Root:         f.path,
-		Scope:        scope,
-		BaseRef:      baseRef,
-		IncludeInfra: f.includeInfra,
-	})
+	result, err := scanner.Scan(cmd.Context(), f.scanOptions(scope, baseRef))
 	if err != nil {
 		return fmt.Errorf("scan workspace: %w", err)
 	}
@@ -364,12 +379,7 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		logger.Debug("ingress limits resolved", "max_diff_chars", limits.MaxDiffChars, "max_payload_chars", limits.MaxPayloadChars, "batch_chars", maxChars)
 	}
 
-	result, err := scanner.Scan(ctx, scanner.ScanOptions{
-		Root:         f.path,
-		Scope:        scope,
-		BaseRef:      baseRef,
-		IncludeInfra: f.includeInfra,
-	})
+	result, err := scanner.Scan(ctx, f.scanOptions(scope, baseRef))
 	if err != nil {
 		return fmt.Errorf("scan workspace: %w", err)
 	}
@@ -415,7 +425,7 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	)
 	clk := deps.clockOrDefault()
 	start := clk.Now()
-	results, batchErr := c.RunBatches(ctx, plan.Batches, meta, progress)
+	results, batchErr := c.RunBatchesWithRetry(ctx, plan.Batches, meta, progress, f.retryFailedBatches)
 	stopProgress()
 	completedBatches := countCompleted(results)
 	if batchErr != nil && completedBatches == 0 {
@@ -504,23 +514,90 @@ func aggregateBatchResults(results []domain.BatchResult) domain.RawAnalysisResul
 }
 
 // buildCoverage derives the report coverage from the scan inventory, the batch
-// plan and the batch outcomes. Skipped entries from the scanner and the slicer
-// are merged without duplicates. When failures are supplied explicitly (partial
-// runs return only completed results), they are counted as failed batches.
-func buildCoverage(result domain.ScanResult, plan domain.BatchPlan, results []domain.BatchResult, failureSets ...[]domain.BatchFailure) domain.Coverage {
-	failed := countFailed(results)
-	if len(failureSets) > 0 && len(failureSets[0]) > failed {
-		failed = len(failureSets[0])
+// plan and the final batch outcomes. results holds only the batches that
+// reached a terminal status (retries already applied), and failures holds the
+// final failures of the run, so a retry that succeeded counts as completed and
+// a failure that survived every retry is reported.
+//
+// FilesInScope counts primary source files (documentation context is excluded).
+// FilesAnalyzed counts distinct primary files of completed batches and
+// FilesScanned mirrors it for compatibility. FailedBatchFiles lists the primary
+// files of batches that did not complete. ContextFiles counts distinct context
+// paths sent in completed batches. Skipped and NotEvaluated are merged as before,
+// and ContextOmitted is copied from the plan.
+func buildCoverage(result domain.ScanResult, plan domain.BatchPlan, results []domain.BatchResult, failures []domain.BatchFailure) domain.Coverage {
+	completedIdx := make(map[int]struct{}, len(results))
+	failedIdx := make(map[int]struct{}, len(failures))
+	for _, r := range results {
+		if r.Status == batchStatusCompleted {
+			completedIdx[r.BatchIndex] = struct{}{}
+		} else {
+			failedIdx[r.BatchIndex] = struct{}{}
+		}
+	}
+	for _, f := range failures {
+		failedIdx[f.BatchIndex] = struct{}{}
+	}
+
+	inScope := 0
+	for _, f := range result.Files {
+		if !f.ContextOnly {
+			inScope++
+		}
+	}
+
+	analyzed := make(map[string]struct{})
+	contextSent := make(map[string]struct{})
+	failedFiles := make(map[string]struct{})
+	for _, batch := range plan.Batches {
+		_, done := completedIdx[batch.Index]
+		_, failed := failedIdx[batch.Index]
+		for _, file := range batch.Files {
+			switch {
+			case done && file.Context:
+				contextSent[file.Path] = struct{}{}
+			case done && !file.Context:
+				analyzed[file.Path] = struct{}{}
+			case failed && !file.Context:
+				failedFiles[file.Path] = struct{}{}
+			}
+		}
+	}
+
+	failed := len(failedIdx)
+	if len(failures) > failed {
+		failed = len(failures)
 	}
 	return domain.Coverage{
-		FilesScanned:     len(result.Files),
+		FilesScanned:     len(analyzed),
+		FilesInScope:     inScope,
+		FilesAnalyzed:    len(analyzed),
 		ManifestsScanned: len(result.Manifests),
 		TotalBatches:     len(plan.Batches),
-		CompletedBatches: countCompleted(results),
+		CompletedBatches: len(completedIdx),
 		FailedBatches:    failed,
+		FailedBatchFiles: sortedKeys(failedFiles),
+		ContextFiles:     len(contextSent),
 		Skipped:          mergeSkipped(result.Skipped, plan.Skipped),
 		NotEvaluated:     sortedNotEvaluated(result.NotEvaluated),
+		ContextOmitted:   sortedSkipped(plan.ContextOmitted),
 	}
+}
+
+// sortedKeys returns the keys of set sorted ascending. It never returns nil.
+func sortedKeys(set map[string]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// sortedSkipped returns a sorted, de-duplicated copy of entries by path then
+// reason. It never returns nil so JSON renders [].
+func sortedSkipped(in []domain.SkippedFile) []domain.SkippedFile {
+	return mergeSkipped(in, nil)
 }
 
 // sortedNotEvaluated returns a copy of the not-evaluated entries ordered by
@@ -662,6 +739,16 @@ func stackNames(stacks []domain.Stack) []string {
 	return names
 }
 
+// ValidationError reports an invalid flag value. It is raised before any
+// configuration lookup or network request and its message never echoes
+// workspace content or secrets.
+type ValidationError struct {
+	Message string
+}
+
+// Error returns the validation message.
+func (e *ValidationError) Error() string { return e.Message }
+
 // validate checks flag values that do not depend on the environment.
 func (f scanFlags) validate() error {
 	if _, err := domain.ParseSeverity(f.failOn); err != nil {
@@ -700,6 +787,9 @@ func (f scanFlags) validate() error {
 	}
 	if f.diffSet && f.diff == "" {
 		return fmt.Errorf("--%s requires a base ref", flagDiff)
+	}
+	if f.retryFailedBatches < minRetryFailedBatches || f.retryFailedBatches > maxRetryFailedBatches {
+		return &ValidationError{Message: fmt.Sprintf("--%s must be between %d and %d", flagRetryFailedBatches, minRetryFailedBatches, maxRetryFailedBatches)}
 	}
 	return nil
 }
@@ -778,6 +868,20 @@ func resolveBatchChars(authMaxPayload int64, limits domain.IngressLimits, limits
 		budget = defaultMaxBatchChars
 	}
 	return budget
+}
+
+// scanOptions builds the scanner options shared by dry-run and submit scans.
+// MaxProjectDocsBytes stays zero so the scanner applies its default cap.
+func (f scanFlags) scanOptions(scope domain.ScanScope, baseRef string) scanner.ScanOptions {
+	return scanner.ScanOptions{
+		Root:                 f.path,
+		Scope:                scope,
+		BaseRef:              baseRef,
+		IncludeInfra:         f.includeInfra,
+		IncludeContextConfig: !f.noContextConfig,
+		IncludeProjectDocs:   f.includeProjectDocs,
+		MaxProjectDocsBytes:  0,
+	}
 }
 
 // scope maps the diff and staged flags to a scan scope and base ref.

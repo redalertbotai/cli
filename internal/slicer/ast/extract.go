@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	sitter "github.com/smacker/go-tree-sitter"
 	"github.com/smacker/go-tree-sitter/golang"
@@ -33,9 +34,11 @@ type extractor func(root *sitter.Node, content []byte) fileFacts
 
 // fileFacts is the internal intermediate result produced by a language extractor.
 type fileFacts struct {
-	imports []string
-	symbols []string
-	roles   []domain.FileRole // role candidates from content heuristics
+	imports     []string
+	symbols     []string
+	roles       []domain.FileRole // role candidates from content heuristics
+	annotations []string          // normalized annotation/decorator names (advisory)
+	routeHints  []string          // literal strings starting with "/" (advisory)
 }
 
 type grammar struct {
@@ -117,6 +120,8 @@ func Extract(rel string, content []byte) (domain.FileMetadata, error) {
 		Role:                bestRole(roles),
 		InternalImportHints: sortedUnique(facts.imports),
 		Symbols:             sortedUnique(facts.symbols),
+		Annotations:         domain.NormalizeAnnotations(facts.annotations),
+		RouteHints:          domain.NormalizeRouteHints(facts.routeHints),
 	}, nil
 }
 
@@ -134,7 +139,18 @@ func bestRole(candidates []domain.FileRole) domain.FileRole {
 	return best
 }
 
-// pathRole infers a fallback role from directory or file names.
+// transversalControlTokens are name tokens that identify cross-cutting controls
+// (filters, middleware, interceptors, guards, advice, error handlers, validators).
+// A path token matches when it equals one of them or ends with one (for example
+// "authenticationfilter" ends with "filter"). Generic tokens such as "handler",
+// "controller" or "route" are intentionally absent.
+var transversalControlTokens = []string{
+	"filter", "middleware", "interceptor", "guard", "advice",
+	"errorhandler", "exceptionhandler", "sanitizer", "validator",
+}
+
+// pathRole infers a fallback role from directory or file names. Precedence:
+// repository, service, transversal control tokens, entrypoint, config, shared.
 func pathRole(rel string) domain.FileRole {
 	lower := strings.ToLower(rel)
 	switch {
@@ -142,13 +158,66 @@ func pathRole(rel string) domain.FileRole {
 		return domain.RoleRepository
 	case containsAny(lower, "/service", "services/"):
 		return domain.RoleService
-	case strings.HasPrefix(lower, "cmd/") || containsAny(lower, "/handler", "/route", "/controller", "/api/", "/cmd/"):
+	case hasControlToken(rel):
+		return domain.RoleService
+	case strings.HasPrefix(lower, "cmd/") || containsAny(lower, "/entrypoint/", "/handler", "/route", "/controller", "/cmd/"):
 		return domain.RoleEntrypoint
 	case containsAny(lower, "config", "next.config", "tsconfig"):
 		return domain.RoleConfig
 	default:
 		return domain.RoleShared
 	}
+}
+
+// hasControlToken reports whether the path tokens (split on separators and camelCase
+// boundaries) match a transversal control token. A token matches when it equals or
+// ends with the control token. Adjacent tokens are also joined, so "exception" +
+// "handler" (from ExceptionHandler) matches "exceptionhandler".
+func hasControlToken(rel string) bool {
+	tokens := pathTokens(rel)
+	for i, tok := range tokens {
+		candidates := []string{tok}
+		if i+1 < len(tokens) {
+			candidates = append(candidates, tok+tokens[i+1])
+		}
+		for _, cand := range candidates {
+			for _, ctl := range transversalControlTokens {
+				if cand == ctl || strings.HasSuffix(cand, ctl) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// pathTokens splits rel into lowercase tokens. Separators are '/', '\\', '-', '_'
+// and '.'. Lowercase-to-uppercase transitions in the original text (camelCase) also
+// start a new token.
+func pathTokens(rel string) []string {
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	var prev rune
+	for _, r := range rel {
+		switch {
+		case r == '/' || r == '\\' || r == '-' || r == '_' || r == '.':
+			flush()
+		case unicode.IsUpper(r) && unicode.IsLower(prev):
+			flush()
+			cur = append(cur, r)
+		default:
+			cur = append(cur, r)
+		}
+		prev = r
+	}
+	flush()
+	return tokens
 }
 
 func containsAny(s string, needles ...string) bool {
@@ -205,12 +274,41 @@ func unquote(s string) string {
 	return strings.Trim(s, "\"'`")
 }
 
+// routeLiteral returns the literal text of a string node when it is a plain route
+// candidate: it must start with "/" and contain no interpolation, escape or
+// whitespace. Quotes and backticks are stripped. The empty string means no hint.
+func routeLiteral(raw string) string {
+	v := unquote(raw)
+	// A bare "/" is almost always a path separator in concatenations such as
+	// BACKOFFICE_PATH + "/"; treating it as a route would make every route
+	// control match every batch.
+	if v == "/" || !strings.HasPrefix(v, "/") || strings.ContainsAny(v, "\\$") || strings.ContainsAny(v, " \t\r\n") {
+		return ""
+	}
+	return v
+}
+
+// annotationSimpleName returns the trailing identifier of an annotation or decorator
+// name (for example "org.x.ControllerAdvice" becomes "ControllerAdvice"), without a
+// leading "@".
+func annotationSimpleName(name string) string {
+	name = strings.TrimPrefix(strings.TrimSpace(name), "@")
+	if i := strings.LastIndex(name, "."); i >= 0 {
+		name = name[i+1:]
+	}
+	return name
+}
+
 // extractGo collects import paths, exported top-level symbols and router/ORM roles.
 func extractGo(root *sitter.Node, content []byte) fileFacts {
 	var f fileFacts
 	hasCobraCommand := false
 	walk(root, func(n *sitter.Node) {
 		switch n.Type() {
+		case "interpreted_string_literal", "raw_string_literal":
+			if r := routeLiteral(n.Content(content)); r != "" {
+				f.routeHints = append(f.routeHints, r)
+			}
 		case "import_spec":
 			if p := unquote(fieldText(n, "path", content)); p != "" {
 				f.imports = append(f.imports, p)

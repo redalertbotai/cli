@@ -111,3 +111,24 @@ func TestCoverageNotEvaluatedZeroValueIsEmpty(t *testing.T) {
 		t.Fatalf("zero Coverage.NotEvaluated = %v, want empty", c.NotEvaluated)
 	}
 }
+
+func TestCoverageZeroValues(t *testing.T) {
+	var c Coverage
+	if c.FilesScanned != 0 || c.FilesInScope != 0 || c.FilesAnalyzed != 0 || c.ContextFiles != 0 {
+		t.Fatalf("zero Coverage counters must be 0: %+v", c)
+	}
+	if c.FailedBatchFiles != nil || c.ContextOmitted != nil {
+		t.Fatalf("zero Coverage slices must be nil: %+v", c)
+	}
+}
+
+func TestBatchFailureStageAndRetryable(t *testing.T) {
+	var legacy BatchFailure
+	if legacy.Stage != "" || legacy.Retryable {
+		t.Fatalf("legacy BatchFailure must have empty stage and not retryable: %+v", legacy)
+	}
+	f := BatchFailure{Stage: "submit", Retryable: true}
+	if f.Stage != "submit" || !f.Retryable {
+		t.Fatalf("stage/retryable not kept: %+v", f)
+	}
+}

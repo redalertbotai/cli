@@ -47,8 +47,29 @@ type sarifLog struct {
 }
 
 type sarifRun struct {
-	Tool    sarifTool     `json:"tool"`
-	Results []sarifResult `json:"results"`
+	Tool       sarifTool       `json:"tool"`
+	Results    []sarifResult   `json:"results"`
+	Properties sarifProperties `json:"properties"`
+}
+
+// sarifProperties carries additive run-level metadata. It never alters results.
+type sarifProperties struct {
+	RedalertCoverage sarifCoverage `json:"redalertCoverage"`
+}
+
+// sarifCoverage summarizes the honest scan coverage for consumers of the SARIF log.
+type sarifCoverage struct {
+	FilesInScope     int            `json:"filesInScope"`
+	FilesAnalyzed    int            `json:"filesAnalyzed"`
+	FailedBatchFiles []string       `json:"failedBatchFiles"`
+	ContextFiles     int            `json:"contextFiles"`
+	ContextOmitted   []sarifSkipped `json:"contextOmitted"`
+}
+
+// sarifSkipped is one omitted context entry: a path and its reason.
+type sarifSkipped struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 type sarifTool struct {
@@ -169,8 +190,28 @@ func buildSARIFLog(r domain.ConsolidatedReport, opts RenderOptions) sarifLog {
 				InformationURI: sarifInfoURI,
 				Rules:          sortedRules(rules),
 			}},
-			Results: results,
+			Results:    results,
+			Properties: sarifProperties{RedalertCoverage: buildSARIFCoverage(r.Coverage)},
 		}},
+	}
+}
+
+// buildSARIFCoverage maps the domain coverage onto the SARIF run properties.
+// Every list is non-nil so the object always serializes with arrays.
+func buildSARIFCoverage(c domain.Coverage) sarifCoverage {
+	inScope, analyzed := coverageFileCounts(c)
+	failed := make([]string, 0, len(c.FailedBatchFiles))
+	failed = append(failed, c.FailedBatchFiles...)
+	omitted := make([]sarifSkipped, 0, len(c.ContextOmitted))
+	for _, s := range c.ContextOmitted {
+		omitted = append(omitted, sarifSkipped{Path: s.Path, Reason: s.Reason})
+	}
+	return sarifCoverage{
+		FilesInScope:     inScope,
+		FilesAnalyzed:    analyzed,
+		FailedBatchFiles: failed,
+		ContextFiles:     c.ContextFiles,
+		ContextOmitted:   omitted,
 	}
 }
 
