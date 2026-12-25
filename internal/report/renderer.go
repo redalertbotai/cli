@@ -120,7 +120,7 @@ func redactReport(r domain.ConsolidatedReport, redactor *domain.Redactor) domain
 
 	r.Coverage.Skipped = redactSkipped(r.Coverage.Skipped, redact)
 	r.Coverage.NotEvaluated = redactSkipped(r.Coverage.NotEvaluated, redact)
-	r.Coverage.ContextOmitted = redactSkipped(r.Coverage.ContextOmitted, redact)
+	r.Coverage.ContextOmitted = redactContextOmissions(r.Coverage.ContextOmitted, redact)
 	r.Coverage.FailedBatchFiles = redactStrings(r.Coverage.FailedBatchFiles, redact)
 	r.AnalysisCoverage = redactAnalysisCoverage(r.AnalysisCoverage, redact)
 
@@ -142,6 +142,34 @@ func redactSkipped(in []domain.SkippedFile, redact func(string) string) []domain
 		s.Reason = redact(s.Reason)
 		out[i] = s
 	}
+	return out
+}
+
+// redactContextOmissions returns a deep copy of omissions with paths and reasons
+// redacted and batch index slices cloned. It never mutates the input; nil stays nil.
+func redactContextOmissions(in []domain.ContextOmission, redact func(string) string) []domain.ContextOmission {
+	if in == nil {
+		return nil
+	}
+	out := make([]domain.ContextOmission, len(in))
+	for i, s := range in {
+		out[i] = domain.ContextOmission{
+			Path:                 redact(s.Path),
+			Reason:               redact(s.Reason),
+			BatchIndexes:         cloneInts(s.BatchIndexes),
+			IncludedBatchIndexes: cloneInts(s.IncludedBatchIndexes),
+		}
+	}
+	return out
+}
+
+// cloneInts returns a fresh slice copy; nil stays nil.
+func cloneInts(in []int) []int {
+	if in == nil {
+		return nil
+	}
+	out := make([]int, len(in))
+	copy(out, in)
 	return out
 }
 

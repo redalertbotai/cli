@@ -5,6 +5,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/redalertbotai/cli/internal/domain"
@@ -40,6 +41,7 @@ func writeBatches(b *strings.Builder, plan domain.BatchPlan, maxPayloadChars int
 	batches := make([]domain.AnalysisBatch, len(plan.Batches))
 	copy(batches, plan.Batches)
 	sort.SliceStable(batches, func(i, j int) bool { return batches[i].Index < batches[j].Index })
+	omittedByBatch := contextOmissionsByBatch(plan.ContextOmitted)
 
 	fmt.Fprintf(b, "Batches: %d (budget: %d chars per batch, total chars: %d)\n",
 		len(batches), maxPayloadChars, plan.TotalChars)
@@ -66,7 +68,28 @@ func writeBatches(b *strings.Builder, plan domain.BatchPlan, maxPayloadChars int
 		for _, manifest := range manifests {
 			fmt.Fprintf(b, "  %-12s %s\t%d bytes\n", "manifest", manifest.Path, manifest.SizeBytes)
 		}
+		omitted := omittedByBatch[batch.Index]
+		fmt.Fprintf(b, "  context omitted (budget): %d\n", len(omitted))
+		for _, p := range omitted {
+			fmt.Fprintf(b, "    %s\n", p)
+		}
 	}
+}
+
+// contextOmissionsByBatch maps each batch index to the sorted context paths
+// omitted in that batch. It never mutates the plan.
+func contextOmissionsByBatch(omitted []domain.ContextOmission) map[int][]string {
+	byBatch := map[int][]string{}
+	for _, entry := range omitted {
+		for _, index := range entry.BatchIndexes {
+			byBatch[index] = append(byBatch[index], entry.Path)
+		}
+	}
+	for index := range byBatch {
+		sort.Strings(byBatch[index])
+		byBatch[index] = slices.Compact(byBatch[index])
+	}
+	return byBatch
 }
 
 // splitBatchFiles separates the primary files from the context copies of one
@@ -113,18 +136,36 @@ func writeCoverage(b *strings.Builder, result domain.ScanResult, plan domain.Bat
 		len(primaries), inScope, len(contexts), len(manifests), len(result.Manifests))
 }
 
-// writeContextOmitted lists context candidates left out by the context budget,
-// with their count. Only paths are printed; these are never primary files.
-func writeContextOmitted(b *strings.Builder, omitted []domain.SkippedFile) {
-	paths := make([]string, 0, len(omitted))
-	for _, entry := range omitted {
-		paths = append(paths, entry.Path)
+// writeContextOmitted lists context candidates left out by the context budget
+// in at least one batch, with their omitted and included batch indexes. Only
+// paths and indexes are printed; these are never primary files content.
+func writeContextOmitted(b *strings.Builder, omitted []domain.ContextOmission) {
+	entries := make([]domain.ContextOmission, len(omitted))
+	copy(entries, omitted)
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	fmt.Fprintf(b, "Context omitted from specific batches (budget): %d\n", len(entries))
+	for _, entry := range entries {
+		omittedBatches := formatBatchIndexes(entry.BatchIndexes)
+		includedBatches := formatBatchIndexes(entry.IncludedBatchIndexes)
+		if includedBatches == "" {
+			fmt.Fprintf(b, "    %s: omitted in batches: %s; not included in any batch\n", entry.Path, omittedBatches)
+			continue
+		}
+		fmt.Fprintf(b, "    %s: omitted in batches: %s; included in batches: %s\n", entry.Path, omittedBatches, includedBatches)
 	}
-	sort.Strings(paths)
-	fmt.Fprintf(b, "Context omitted (budget): %d\n", len(paths))
-	for _, p := range paths {
-		fmt.Fprintf(b, "    %s\n", p)
+}
+
+// formatBatchIndexes formats sorted batch indexes as "1, 2, 5" and returns an
+// empty string when none are present.
+func formatBatchIndexes(indexes []int) string {
+	if len(indexes) == 0 {
+		return ""
 	}
+	parts := make([]string, 0, len(indexes))
+	for _, index := range indexes {
+		parts = append(parts, strconv.Itoa(index))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // writeNotEvaluated lists the curated infrastructure paths that were left out

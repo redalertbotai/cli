@@ -190,6 +190,9 @@ func newItemCosts(byPath map[string]domain.SourceFile, roleOf func(string) domai
 }
 
 func (c *itemCosts) file(f domain.BatchFile) int {
+	if f.Context {
+		return fileItemCost(f)
+	}
 	if cost, ok := c.files[f.Path]; ok {
 		return cost
 	}
@@ -410,8 +413,9 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 						continue
 					}
 					nbFile := fileOf(nb)
-					if b.fits(nbFile) {
-						b.addBatchFile(nbFile)
+					nbFile.Context = true
+					if b.fitsContextFile(nbFile) {
+						b.addContextFile(nbFile)
 					}
 					continue
 				}
@@ -442,6 +446,9 @@ func PackBatches(g *graph.Graph, files []domain.SourceFile, metas map[string]dom
 	// with the full budget, so its primary is never reduced by context reserve.
 	bins = append(bins, largeBuilders...)
 	bins = attachOverflowManifests(bins, budget, envelope, costs, candidateManifests, maxFiles, maxManifests)
+	for i, b := range bins {
+		b.index = i + 1
+	}
 
 	omitted := injectContext(bins, contextCands, byPath, roleOf, metas, costs, budget, contextCap, reserve, maxFiles)
 	return finalize(bins, skipped, omitted), nil
@@ -752,6 +759,7 @@ type batchBuilder struct {
 	// large marks a group built for a file that needs the full budget. Such
 	// batches never receive transversal context beyond the full-budget cap.
 	large         bool
+	index         int // 1-based batch index, assigned before context injection
 	budget        int
 	chars         int
 	maxFiles      int
@@ -828,6 +836,37 @@ func (b *batchBuilder) addBatchFile(f domain.BatchFile) {
 	}
 }
 
+// contextFileAddCost returns the exact incremental serialized cost of adding a
+// context copy (which includes the ,"context":true member), including the JSON
+// array comma when the batch already has a file.
+func (b *batchBuilder) contextFileAddCost(f domain.BatchFile) int {
+	cost := fileItemCost(f)
+	if len(b.files) > 0 {
+		cost++
+	}
+	return cost
+}
+
+func (b *batchBuilder) fitsContextFile(f domain.BatchFile) bool {
+	if len(b.files) >= b.maxFiles {
+		return false
+	}
+	return b.chars+b.contextFileAddCost(f) <= b.budget
+}
+
+func (b *batchBuilder) addContextFile(f domain.BatchFile) {
+	if b.inBatch[f.Path] {
+		return
+	}
+	b.chars += b.contextFileAddCost(f)
+	b.files = append(b.files, f)
+	b.inBatch[f.Path] = true
+	b.languages[f.Language] = true
+	for _, eco := range languageEcosystems[f.Language] {
+		b.ecos[eco] = true
+	}
+}
+
 func (b *batchBuilder) wantsEcosystem(eco string) bool { return b.ecos[eco] }
 
 func (b *batchBuilder) manifestFits(itemCost int) bool {
@@ -856,10 +895,10 @@ func (b *batchBuilder) addManifest(m domain.ManifestFile) {
 }
 
 // finalize converts the builders into the public plan with stable ordering.
-func finalize(builders []*batchBuilder, skipped []domain.SkippedFile, omitted []domain.SkippedFile) domain.BatchPlan {
+func finalize(builders []*batchBuilder, skipped []domain.SkippedFile, omitted []domain.ContextOmission) domain.BatchPlan {
 	plan := domain.BatchPlan{Skipped: skipped}
 	distinct := map[string]bool{}
-	for _, b := range builders {
+	for i, b := range builders {
 		slices.SortStableFunc(b.files, func(x, y domain.BatchFile) int {
 			if c := domain.CompareRoles(x.Role, y.Role); c != 0 {
 				return c
@@ -878,7 +917,12 @@ func finalize(builders []*batchBuilder, skipped []domain.SkippedFile, omitted []
 				distinct[f.Path] = true
 			}
 		}
+		index := b.index
+		if index <= 0 {
+			index = i + 1
+		}
 		plan.Batches = append(plan.Batches, domain.AnalysisBatch{
+			Index:      index,
 			Files:      b.files,
 			Manifests:  b.manifests,
 			TotalChars: b.chars,
@@ -886,26 +930,41 @@ func finalize(builders []*batchBuilder, skipped []domain.SkippedFile, omitted []
 		plan.TotalChars += b.chars
 	}
 	for i := range plan.Batches {
-		plan.Batches[i].Index = i + 1
 		plan.Batches[i].Total = len(plan.Batches)
 	}
 	plan.TotalFiles = len(distinct)
 	sort.SliceStable(plan.Skipped, func(i, j int) bool { return plan.Skipped[i].Path < plan.Skipped[j].Path })
-	plan.ContextOmitted = uniqueSortedSkipped(omitted)
+	plan.ContextOmitted = sortedContextOmissions(omitted)
 	return plan
 }
 
-// uniqueSortedSkipped returns entries sorted by path with duplicate paths removed.
-func uniqueSortedSkipped(in []domain.SkippedFile) []domain.SkippedFile {
+// sortedContextOmissions returns context omissions sorted by path with sorted,
+// de-duplicated batch index lists. It preserves nil when there are no entries.
+func sortedContextOmissions(in []domain.ContextOmission) []domain.ContextOmission {
 	if len(in) == 0 {
 		return nil
 	}
 	out := slices.Clone(in)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	for i := range out {
+		out[i].BatchIndexes = sortedUniqueInts(out[i].BatchIndexes)
+		out[i].IncludedBatchIndexes = sortedUniqueInts(out[i].IncludedBatchIndexes)
+	}
+	return out
+}
+
+// sortedUniqueInts returns a sorted copy of values without duplicates. Empty
+// and nil inputs return nil.
+func sortedUniqueInts(values []int) []int {
+	if len(values) == 0 {
+		return nil
+	}
+	out := slices.Clone(values)
+	sort.Ints(out)
 	dedup := out[:1]
-	for _, e := range out[1:] {
-		if e.Path != dedup[len(dedup)-1].Path {
-			dedup = append(dedup, e)
+	for _, v := range out[1:] {
+		if v != dedup[len(dedup)-1] {
+			dedup = append(dedup, v)
 		}
 	}
 	return dedup
@@ -1058,15 +1117,22 @@ func contextReserve(cands []contextCandidate, contextCap int) int {
 // primary file. Candidates are visited in priority order; each copy is added only
 // if the batch has room for it (maxFiles, exact cost within the batch budget and
 // within the batch's context capacity). Route-specific controls are only offered
-// to batches whose primary files declare a matching route hint (or to a batch
-// with entrypoints but no extractable route hints, as a conservative fallback).
-// Candidates that apply but do not fit are recorded in the returned omitted list
-// with SkipReasonContextBudget. Primaries are never modified or removed here.
-func injectContext(bins []*batchBuilder, cands []contextCandidate, byPath map[string]domain.SourceFile, roleOf func(string) domain.FileRole, metas map[string]domain.FileMetadata, costs *itemCosts, budget, contextCap, reserve, maxFiles int) []domain.SkippedFile {
+// to batches whose primary route-defining files declare a matching route hint
+// (or to a batch with route definers but no extractable route hints, as a
+// conservative fallback). Candidates that apply but do not fit are recorded per
+// batch in the returned omitted list with SkipReasonContextBudget. Primaries are
+// never modified or removed here.
+func injectContext(bins []*batchBuilder, cands []contextCandidate, byPath map[string]domain.SourceFile, roleOf func(string) domain.FileRole, metas map[string]domain.FileMetadata, costs *itemCosts, budget, contextCap, reserve, maxFiles int) []domain.ContextOmission {
 	if len(cands) == 0 {
 		return nil
 	}
-	failed := map[string]bool{}
+	omittedBatches := map[string]map[int]bool{}
+	markOmitted := func(path string, batchIndex int) {
+		if omittedBatches[path] == nil {
+			omittedBatches[path] = map[int]bool{}
+		}
+		omittedBatches[path][batchIndex] = true
+	}
 	for _, b := range bins {
 		if !hasPrimary(b) {
 			continue
@@ -1075,21 +1141,22 @@ func injectContext(bins []*batchBuilder, cands []contextCandidate, byPath map[st
 		if b.large {
 			capacity = contextCap
 		}
-		primaryRoutes, hasEntrypoint, hasRouteHints := batchRouteHints(b, metas)
+		primaryRoutes, hasDefiner, hasRouteHints := batchRouteHints(b, metas)
 		used := 0
 		for _, c := range cands {
 			if b.has(c.path) {
 				continue
 			}
-			if !contextCandidateApplies(c, metas[c.path], primaryRoutes, hasEntrypoint, hasRouteHints) {
+			if !contextCandidateApplies(c, metas[c.path], primaryRoutes, hasDefiner, hasRouteHints) {
 				continue
 			}
 			if b.budget == 0 {
+				markOmitted(c.path, b.index)
 				continue
 			}
 			room := budget - b.chars
 			if room <= 0 {
-				failed[c.path] = true
+				markOmitted(c.path, b.index)
 				continue
 			}
 			addCost := c.cost
@@ -1106,7 +1173,7 @@ func injectContext(bins []*batchBuilder, cands []contextCandidate, byPath map[st
 			// The remaining room is enforced by b.chars+addCost; comparing used
 			// against room would subtract already-added context bytes twice.
 			if len(b.files) >= maxFiles || b.chars+addCost > budget || used+capCost > capacity {
-				failed[c.path] = true
+				markOmitted(c.path, b.index)
 				continue
 			}
 			copy := batchFileFrom(byPath[c.path], roleOf(c.path), metas[c.path])
@@ -1117,32 +1184,60 @@ func injectContext(bins []*batchBuilder, cands []contextCandidate, byPath map[st
 			b.inBatch[c.path] = true
 		}
 	}
-	// A candidate that could not fit an applicable batch is a limitation for
-	// that batch and is listed once. Candidates that are primary in a batch, or
-	// whose route does not apply, are never marked failed.
-	omitted := make([]domain.SkippedFile, 0, len(cands))
-	for _, c := range cands {
-		if failed[c.path] {
-			omitted = append(omitted, domain.SkippedFile{Path: c.path, Reason: domain.SkipReasonContextBudget})
+	includedBatches := map[string]map[int]bool{}
+	for _, b := range bins {
+		for _, f := range b.files {
+			if includedBatches[f.Path] == nil {
+				includedBatches[f.Path] = map[int]bool{}
+			}
+			includedBatches[f.Path][b.index] = true
 		}
+	}
+	omitted := make([]domain.ContextOmission, 0, len(cands))
+	for _, c := range cands {
+		if len(omittedBatches[c.path]) == 0 {
+			continue
+		}
+		omitted = append(omitted, domain.ContextOmission{
+			Path:                 c.path,
+			Reason:               domain.SkipReasonContextBudget,
+			BatchIndexes:         sortedIntSet(omittedBatches[c.path]),
+			IncludedBatchIndexes: sortedIntSet(includedBatches[c.path]),
+		})
 	}
 	return omitted
 }
 
-// batchRouteHints collects the route literals declared by the primary files of a batch
-// and whether any primary is an entrypoint. hasRouteHints distinguishes a batch whose
-// entrypoint routes are dynamic/unrecognized (conservative fallback includes all route
-// controls) from a batch with no entrypoint at all (route controls do not apply).
-func batchRouteHints(b *batchBuilder, metas map[string]domain.FileMetadata) (routes []string, hasEntrypoint, hasRouteHints bool) {
+// sortedIntSet converts a set of 1-based batch indexes into a sorted slice.
+func sortedIntSet(set map[int]bool) []int {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(set))
+	for index := range set {
+		out = append(out, index)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// batchRouteHints collects the route literals declared by primary route-defining
+// files of a batch and whether any primary file is a route definer. Client
+// services that merely contain URL literals are ignored. hasRouteHints
+// distinguishes a batch whose routes are dynamic/unrecognized (conservative
+// fallback includes all route controls) from a batch with no route definer at all
+// (route controls do not apply).
+func batchRouteHints(b *batchBuilder, metas map[string]domain.FileMetadata) (routes []string, hasDefiner, hasRouteHints bool) {
 	seen := map[string]bool{}
 	for _, f := range b.files {
 		if f.Context || isTestPath(f.Path) {
 			continue
 		}
 		meta := metas[f.Path]
-		if meta.Role == domain.RoleEntrypoint {
-			hasEntrypoint = true
+		if meta.Role != domain.RoleEntrypoint && !meta.RouteDefining {
+			continue
 		}
+		hasDefiner = true
 		for _, h := range meta.RouteHints {
 			if h == "" || seen[h] {
 				continue
@@ -1151,15 +1246,15 @@ func batchRouteHints(b *batchBuilder, metas map[string]domain.FileMetadata) (rou
 			routes = append(routes, h)
 		}
 	}
-	return routes, hasEntrypoint, len(routes) > 0
+	return routes, hasDefiner, len(routes) > 0
 }
 
 // contextCandidateApplies reports whether a candidate should be offered to a batch.
 // Global controls and config/docs apply everywhere. Route-specific controls apply only to
-// batches with a matching primary route hint; a batch with entrypoints but no extractable
-// hints falls back to including all route controls, while non-entrypoint batches (services,
-// tests, utilities) do not need route-specific boundary filters.
-func contextCandidateApplies(c contextCandidate, meta domain.FileMetadata, primaryRoutes []string, hasEntrypoint, hasRouteHints bool) bool {
+// batches with a matching primary route hint; a batch with route definers but no extractable
+// hints falls back to including all route controls, while batches without route definers
+// (services, tests, utilities) do not need route-specific boundary filters.
+func contextCandidateApplies(c contextCandidate, meta domain.FileMetadata, primaryRoutes []string, hasDefiner, hasRouteHints bool) bool {
 	if c.kind != domain.ContextKindRouteControl {
 		return true
 	}
@@ -1168,7 +1263,7 @@ func contextCandidateApplies(c contextCandidate, meta domain.FileMetadata, prima
 		return true
 	}
 	if !hasRouteHints {
-		return hasEntrypoint
+		return hasDefiner
 	}
 	for _, ch := range candHints {
 		for _, ph := range primaryRoutes {

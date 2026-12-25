@@ -778,10 +778,25 @@ func TestPackBatchesReusesSharedHelperAsDirectContext(t *testing.T) {
 	if len(plan.Batches) != 2 {
 		t.Fatalf("batches=%d, want 2 (one per chain)", len(plan.Batches))
 	}
+	primaryOccurrences := 0
+	contextOccurrences := 0
 	for _, b := range plan.Batches {
 		paths := batchPaths(b)
 		if !slices.Contains(paths, "src/shared.ts") {
 			t.Errorf("batch %d missing shared context helper: %v", b.Index, paths)
 		}
+		for _, f := range b.Files {
+			if f.Path != "src/shared.ts" {
+				continue
+			}
+			if f.Context {
+				contextOccurrences++
+			} else {
+				primaryOccurrences++
+			}
+		}
+	}
+	if primaryOccurrences != 1 || contextOccurrences != 1 {
+		t.Fatalf("shared helper occurrences primary=%d context=%d, want 1/1", primaryOccurrences, contextOccurrences)
 	}
 }

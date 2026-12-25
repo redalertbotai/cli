@@ -356,6 +356,7 @@ The JSON report keeps `schemaVersion` `1.0`. The following fields are additive:
 | `dependencies[].summary` | Kept for compatibility; populated from the advisory description. |
 | `findings[].impact` | Real-world impact text supplied by the engine, when present. |
 | `coverage.notEvaluated` | Curated infrastructure files left out by default. Always an array. |
+| `coverage.contextOmitted[]` | Context candidates omitted in at least one eligible batch: `path`, `reason`, `batchIndexes` and `includedBatchIndexes` (batch indexes 1-based, sorted, never null). |
 | `analysisCoverage` | Engine coverage block (omitted when the server does not send it). |
 
 Consumers must ignore fields they do not recognize.
@@ -402,19 +403,30 @@ To reduce false "unprotected" findings, the scanner sends such controls as
    Test and fixture paths are never treated as context. Global controls are
    preferred over route-scoped ones (files with literal route hints), followed
    by configuration and documentation.
-3. **Budget-aware context injection.** Every batch that contains at least one
+3. **Route-aware eligibility.** Route-scoped controls are offered only to batches
+   whose primary route-defining files declare a compatible route prefix. A
+   route-defining file is an `entrypoint` or a file whose AST contains an actual
+   server route declaration (controller mappings, route decorators, router
+   registration in Java, Python, Go and JavaScript/TypeScript). HTTP clients,
+   gateways and services that only contain URL string literals are ignored. A
+   batch with route definers but no extractable route hints keeps the conservative
+   fallback of receiving all route controls; a route control with no route hints
+   remains applicable everywhere.
+4. **Budget-aware context injection.** Every batch that contains at least one
    primary file may receive copies of control files, configuration files and
    documentation that are primary in another batch. Each copy is marked
    `context: true`. Context uses at most `min(32 KiB, 20% of the batch budget)`
    and never causes a primary file to be truncated or dropped. Candidates that
-   do not fit are listed under *Context not included (budget)*.
-4. **Retry of unaccepted submissions.** After the first pass, batches whose
+   do not fit a batch are listed per batch under *Context omitted from specific
+   batches (budget)*, with the omitted batch indexes and the batches where the
+   same path was included as primary or context.
+5. **Retry of unaccepted submissions.** After the first pass, batches whose
    submission was not accepted (`RATE_LIMITED`, `5xx`, transport timeout) are
    resubmitted up to `--retry-failed-batches` extra rounds, respecting
    `Retry-After` and the shared submission gate. A batch that already returned
    an `analysisUuid` is never resubmitted, so quota is not charged twice. Quota
    exhaustion is terminal and is not retried.
-5. **Honest coverage.** The report separates files in scope, files analyzed
+6. **Honest coverage.** The report separates files in scope, files analyzed
    (primary files of completed batches), context files, and files of failed
    batches, which are listed by path. `filesScanned` now reports analyzed files
    only, so a failed batch can no longer inflate the count.
@@ -433,9 +445,12 @@ Limits:
 the primary file count (`files=`), the context file count (`context=`), the
 manifests, the characters used against the budget, and each file with its role.
 Context entries are suffixed with `context: true` and show only their path and
-size. The coverage line reads `primary files X/Y in batches; context files Z
-distinct; manifests X/Y attached`, followed by the *Context omitted (budget)*
-paths and the *Not evaluated* list. No file content is printed.
+size. After the batch contents it prints `context omitted (budget): N` and the
+paths omitted in that batch. The coverage line reads `primary files X/Y in
+batches; context files Z distinct; manifests X/Y attached`, followed by the
+*Context omitted from specific batches (budget)* section with each path's
+omitted/included batch indexes (or `not included in any batch`) and the *Not
+evaluated* list. No file content is printed.
 
 #### Rollout and retention
 

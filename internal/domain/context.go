@@ -41,3 +41,17 @@ func (k ContextKind) Priority() int {
 		return 4
 	}
 }
+
+// ContextOmission records that a context candidate was offered to at least one
+// eligible batch but did not fit the context budget in one or more batches.
+// Indexes are 1-based AnalysisBatch.Index values, sorted ascending and unique.
+// The domain carries no JSON tags; the report package owns the wire shape.
+type ContextOmission struct {
+	Path   string
+	Reason string
+	// BatchIndexes lists eligible batches where the candidate was omitted.
+	BatchIndexes []int
+	// IncludedBatchIndexes lists all batches where the path is present, either
+	// as a primary file or as a context copy. It is always the union of both.
+	IncludedBatchIndexes []int
+}

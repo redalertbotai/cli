@@ -34,11 +34,12 @@ type extractor func(root *sitter.Node, content []byte) fileFacts
 
 // fileFacts is the internal intermediate result produced by a language extractor.
 type fileFacts struct {
-	imports     []string
-	symbols     []string
-	roles       []domain.FileRole // role candidates from content heuristics
-	annotations []string          // normalized annotation/decorator names (advisory)
-	routeHints  []string          // literal strings starting with "/" (advisory)
+	imports       []string
+	symbols       []string
+	roles         []domain.FileRole // role candidates from content heuristics
+	annotations   []string          // normalized annotation/decorator names (advisory)
+	routeHints    []string          // literal strings starting with "/" (advisory)
+	routeDefining bool              // AST declares or registers server routes
 }
 
 type grammar struct {
@@ -122,6 +123,7 @@ func Extract(rel string, content []byte) (domain.FileMetadata, error) {
 		Symbols:             sortedUnique(facts.symbols),
 		Annotations:         domain.NormalizeAnnotations(facts.annotations),
 		RouteHints:          domain.NormalizeRouteHints(facts.routeHints),
+		RouteDefining:       facts.routeDefining,
 	}, nil
 }
 
@@ -321,13 +323,17 @@ func extractGo(root *sitter.Node, content []byte) fileFacts {
 			if isCobraRunLiteral(n, content) {
 				hasCobraCommand = true
 			}
+		case "call_expression":
+			if goRouteRegistrationCall(n, content) {
+				f.routeDefining = true
+			}
 		}
 	})
 	for _, imp := range f.imports {
 		if containsAny(imp, "database/sql", "gorm.io", "jmoiron/sqlx", "go.mongodb.org") {
 			f.roles = append(f.roles, domain.RoleRepository)
 		}
-		if containsAny(imp, "net/http", "gin-gonic", "labstack/echo", "gofiber", "go-chi/chi") {
+		if containsAny(imp, "gin-gonic", "labstack/echo", "gofiber", "go-chi/chi") {
 			f.roles = append(f.roles, domain.RoleEntrypoint)
 		}
 	}
@@ -393,4 +399,99 @@ func isCobraRunLiteral(n *sitter.Node, content []byte) bool {
 
 func isExportedGo(name string) bool {
 	return name != "" && name[0] >= 'A' && name[0] <= 'Z'
+}
+
+var goRouteMethods = map[string]bool{
+	"get": true, "post": true, "put": true, "patch": true, "delete": true,
+	"options": true, "head": true, "any": true, "group": true, "route": true,
+}
+
+var goServerRouteTokens = map[string]bool{
+	"router": true, "routers": true, "route": true, "routes": true,
+	"mux": true, "app": true, "server": true, "engine": true,
+	"chi": true, "gin": true, "echo": true, "fiber": true,
+	"fastify": true, "hono": true, "express": true, "koa": true, "api": true,
+}
+
+var goClientRouteTokens = map[string]bool{
+	"client": true, "axios": true, "fetch": true, "gateway": true,
+	"resty": true, "httpclient": true, "https": true,
+}
+
+// goRouteRegistrationCall reports whether n is a call expression that registers
+// a server route (net/http HandleFunc/Handle or a router-specific method such as
+// router.GET, mux.HandleFunc, r.Group). Client calls such as http.Get or
+// client.Get are rejected so a URL literal in a client service is not treated
+// as a route definition.
+func goRouteRegistrationCall(n *sitter.Node, content []byte) bool {
+	if n == nil || n.Type() != "call_expression" {
+		return false
+	}
+	fn := n.ChildByFieldName("function")
+	if fn == nil {
+		return false
+	}
+	callee := strings.TrimSpace(fn.Content(content))
+	if callee == "" {
+		return false
+	}
+	receiver := ""
+	method := callee
+	if i := strings.LastIndex(callee, "."); i >= 0 {
+		receiver = callee[:i]
+		method = callee[i+1:]
+	}
+	if method == "HandleFunc" || method == "Handle" {
+		return true
+	}
+	lower := strings.ToLower(method)
+	if !goRouteMethods[lower] {
+		return false
+	}
+	receiverTokens := pathTokens(receiver)
+	if receiver == "http" || receiver == "https" {
+		return false
+	}
+	for _, token := range receiverTokens {
+		if goClientRouteTokens[token] {
+			return false
+		}
+	}
+	args := goCallArguments(n)
+	argCount := 0
+	firstRouteLiteral := ""
+	if args != nil {
+		argCount = int(args.NamedChildCount())
+		if argCount > 0 {
+			first := args.NamedChild(0)
+			if first != nil && (first.Type() == "interpreted_string_literal" || first.Type() == "raw_string_literal") {
+				firstRouteLiteral = routeLiteral(first.Content(content))
+			}
+		}
+	}
+	for _, token := range receiverTokens {
+		if goServerRouteTokens[token] {
+			return true
+		}
+	}
+	if firstRouteLiteral == "" {
+		return false
+	}
+	if lower == "group" || lower == "route" {
+		return true
+	}
+	return argCount >= 2
+}
+
+// goCallArguments returns the argument list of a Go call expression.
+func goCallArguments(n *sitter.Node) *sitter.Node {
+	if args := n.ChildByFieldName("arguments"); args != nil {
+		return args
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		if c := n.NamedChild(i); c != nil && c.Type() == "argument_list" {
+			return c
+		}
+	}
+	return nil
 }

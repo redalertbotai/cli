@@ -302,13 +302,26 @@ func writeTerminalFailedBatchFiles(b *strings.Builder, paths []string, text *rep
 	}
 }
 
-// writeTerminalContextOmitted lists context candidates left out by the budget.
-func writeTerminalContextOmitted(b *strings.Builder, omitted []domain.SkippedFile, text *reportCatalog) {
+// writeTerminalContextOmitted lists context candidates omitted in at least one
+// eligible batch, showing the omitted and included batch indexes per path.
+func writeTerminalContextOmitted(b *strings.Builder, omitted []domain.ContextOmission, text *reportCatalog) {
 	if len(omitted) == 0 {
 		return
 	}
-	fmt.Fprintf(b, "  %s: %d\n", text.coverageContextOmitTitle, len(omitted))
-	writeTerminalSkippedGroups(b, omitted, text)
+	entries := sortedContextOmissions(omitted)
+	fmt.Fprintf(b, "  %s: %d\n", text.coverageContextOmitTitle, len(entries))
+	limit := len(entries)
+	more := 0
+	if limit > skippedReasonCap {
+		limit = skippedReasonCap
+		more = len(entries) - limit
+	}
+	for _, entry := range entries[:limit] {
+		fmt.Fprintf(b, "      - %s: %s\n", terminalSafe(entry.Path), contextOmissionPhrase(entry, text))
+	}
+	if more > 0 {
+		fmt.Fprintf(b, "      %s\n", fmt.Sprintf(text.skippedMoreFmt, more))
+	}
 }
 
 // writeTerminalAnalysisCoverage renders knowledge, SCA and diagnostics counters.

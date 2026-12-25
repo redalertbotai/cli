@@ -83,8 +83,9 @@ type Coverage struct {
 	// NotEvaluated lists infrastructure paths that were intentionally not sent
 	// for analysis (see SkipReasonNotEvaluated), ordered by Path.
 	NotEvaluated []SkippedFile
-	// ContextOmitted lists context candidates that did not fit the context budget, ordered by Path.
-	ContextOmitted []SkippedFile
+	// ContextOmitted lists context candidates that did not fit the context budget
+	// in at least one eligible batch, ordered by Path.
+	ContextOmitted []ContextOmission
 }
 
 // RawAnalysisResult aggregates every completed batch of a scan, plus the
