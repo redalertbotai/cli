@@ -286,6 +286,11 @@ func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int6
 	if !regular {
 		return nil
 	}
+	if info.Size() == 0 {
+		// Empty files have no analyzable content and would be rejected by the API's
+		// non-blank content validation; omit them like other unclassified text files.
+		return nil
+	}
 	if info.Size() > maxFileBytes {
 		result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonOversized})
 		return nil
