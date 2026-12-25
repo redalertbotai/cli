@@ -2,6 +2,7 @@ package report
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -20,8 +21,13 @@ func fieldCoverage() domain.Coverage {
 		FailedBatches:    1,
 		FailedBatchFiles: []string{"src/fail/Alpha.java", "src/fail/Beta.java"},
 		ContextFiles:     2,
-		ContextOmitted: []domain.SkippedFile{
-			{Path: "src/ctx/BigFilter.java", Reason: domain.SkipReasonContextBudget},
+		ContextOmitted: []domain.ContextOmission{
+			{
+				Path:                 "src/ctx/BigFilter.java",
+				Reason:               domain.SkipReasonContextBudget,
+				BatchIndexes:         []int{2},
+				IncludedBatchIndexes: []int{1},
+			},
 		},
 	}
 }
@@ -72,6 +78,14 @@ func TestJSONCoverageNewFieldsAndSchema(t *testing.T) {
 	if entry["path"] != "src/ctx/BigFilter.java" || entry["reason"] != "context_budget_exceeded" {
 		t.Fatalf("contextOmitted entry = %v", entry)
 	}
+	batchIndexes, ok := entry["batchIndexes"].([]any)
+	if !ok || len(batchIndexes) != 1 || batchIndexes[0] != float64(2) {
+		t.Fatalf("contextOmitted batchIndexes = %v", entry["batchIndexes"])
+	}
+	included, ok := entry["includedBatchIndexes"].([]any)
+	if !ok || len(included) != 1 || included[0] != float64(1) {
+		t.Fatalf("contextOmitted includedBatchIndexes = %v", entry["includedBatchIndexes"])
+	}
 	// Content, symbols and imports must never appear in the coverage contract.
 	for _, forbidden := range []string{"content", "symbols", "imports"} {
 		if strings.Contains(out, `"`+forbidden+`"`) {
@@ -104,6 +118,73 @@ func TestJSONCoverageArraysNeverNull(t *testing.T) {
 	}
 }
 
+func TestJSONAndSARIFContextOmissionArraysNeverNull(t *testing.T) {
+	report := fieldReport(domain.Coverage{
+		ContextOmitted: []domain.ContextOmission{{
+			Path:   "docs/big.md",
+			Reason: domain.SkipReasonContextBudget,
+		}},
+	})
+	out := renderJSONText(t, report)
+	doc := decodeCoverageDoc(t, out)
+	omitted := doc.Coverage["contextOmitted"].([]any)
+	entry := omitted[0].(map[string]any)
+	for _, key := range []string{"batchIndexes", "includedBatchIndexes"} {
+		if arr, ok := entry[key].([]any); !ok || len(arr) != 0 {
+			t.Fatalf("json %s = %#v, want empty array", key, entry[key])
+		}
+	}
+
+	raw, _ := renderSARIF(t, report)
+	var sarifDoc struct {
+		Runs []struct {
+			Properties struct {
+				RedalertCoverage struct {
+					ContextOmitted []map[string]any `json:"contextOmitted"`
+				} `json:"redalertCoverage"`
+			} `json:"properties"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(raw, &sarifDoc); err != nil {
+		t.Fatalf("unmarshal sarif: %v", err)
+	}
+	entries := sarifDoc.Runs[0].Properties.RedalertCoverage.ContextOmitted
+	if len(entries) != 1 {
+		t.Fatalf("sarif contextOmitted = %v", entries)
+	}
+	for _, key := range []string{"batchIndexes", "includedBatchIndexes"} {
+		if arr, ok := entries[0][key].([]any); !ok || len(arr) != 0 {
+			t.Fatalf("sarif %s = %#v, want empty array", key, entries[0][key])
+		}
+	}
+}
+
+func TestContextOmissionNotIncludedAnyBatchRenderedEnglishAndPortuguese(t *testing.T) {
+	report := fieldReport(domain.Coverage{
+		ContextOmitted: []domain.ContextOmission{{
+			Path:         "docs/big.md",
+			Reason:       domain.SkipReasonContextBudget,
+			BatchIndexes: []int{1, 2},
+		}},
+	})
+	md := renderMarkdown(t, RenderOptions{}, report)
+	if !strings.Contains(md, "docs/big.md: omitted in batches 1, 2; not included in any batch") {
+		t.Fatalf("en markdown missing no-included phrase:\n%s", md)
+	}
+	term := renderTerminal(t, RenderOptions{}, report)
+	if !strings.Contains(term, "docs/big.md: omitted in batches 1, 2; not included in any batch") {
+		t.Fatalf("en terminal missing no-included phrase:\n%s", term)
+	}
+	ptMD := renderMarkdown(t, RenderOptions{Lang: "pt-BR"}, report)
+	if !strings.Contains(ptMD, "docs/big.md: omitido em lotes 1, 2; não incluído em nenhum lote") {
+		t.Fatalf("pt-BR markdown missing no-included phrase:\n%s", ptMD)
+	}
+	ptTerm := renderTerminal(t, RenderOptions{Lang: "pt-BR"}, report)
+	if !strings.Contains(ptTerm, "docs/big.md: omitido em lotes 1, 2; não incluído em nenhum lote") {
+		t.Fatalf("pt-BR terminal missing no-included phrase:\n%s", ptTerm)
+	}
+}
+
 func TestCoverageFailedAndContextRenderedEnglishAndPortuguese(t *testing.T) {
 	report := fieldReport(fieldCoverage())
 
@@ -114,10 +195,10 @@ func TestCoverageFailedAndContextRenderedEnglishAndPortuguese(t *testing.T) {
 		"- **Context files:** 2",
 		"### Files not evaluated (batch failed)",
 		"- src/fail/Alpha.java",
-		"### Context not included (budget)",
-		"context\\_budget\\_exceeded** (1)",
+		"### Context omitted from specific batches (budget)",
+		"- src/ctx/BigFilter.java: omitted in batches 2; included in batches 1",
 		"**Files not evaluated:** 2",
-		"**Context files omitted:** 1",
+		"**Context files with batch omissions:** 1",
 	} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("en markdown missing %q:\n%s", want, md)
@@ -131,8 +212,8 @@ func TestCoverageFailedAndContextRenderedEnglishAndPortuguese(t *testing.T) {
 		"Context files:",
 		"Files not evaluated (batch failed): 2",
 		"- src/fail/Beta.java",
-		"Context not included (budget): 1",
-		"- src/ctx/BigFilter.java",
+		"Context omitted from specific batches (budget): 1",
+		"- src/ctx/BigFilter.java: omitted in batches 2; included in batches 1",
 	} {
 		if !strings.Contains(term, want) {
 			t.Fatalf("en terminal missing %q:\n%s", want, term)
@@ -146,7 +227,8 @@ func TestCoverageFailedAndContextRenderedEnglishAndPortuguese(t *testing.T) {
 		"Arquivos analisados",
 		"Arquivos de contexto",
 		"### Arquivos não avaliados (falha de lote)",
-		"### Contexto não incluído (orçamento)",
+		"### Contexto não incluído em lotes específicos (orçamento)",
+		"- src/ctx/BigFilter.java: omitido em lotes 2; incluído em lotes 1",
 	} {
 		if !strings.Contains(ptMD, want) {
 			t.Fatalf("pt-BR markdown missing %q:\n%s", want, ptMD)
@@ -154,7 +236,8 @@ func TestCoverageFailedAndContextRenderedEnglishAndPortuguese(t *testing.T) {
 	}
 	ptTerm := renderTerminal(t, ptOpts, report)
 	if !strings.Contains(ptTerm, "Arquivos não avaliados (falha de lote): 2") ||
-		!strings.Contains(ptTerm, "Contexto não incluído (orçamento): 1") {
+		!strings.Contains(ptTerm, "Contexto não incluído em lotes específicos (orçamento): 1") ||
+		!strings.Contains(ptTerm, "- src/ctx/BigFilter.java: omitido em lotes 2; incluído em lotes 1") {
 		t.Fatalf("pt-BR terminal missing failed/context sections:\n%s", ptTerm)
 	}
 }
@@ -162,7 +245,7 @@ func TestCoverageFailedAndContextRenderedEnglishAndPortuguese(t *testing.T) {
 func TestCoverageNoFailureKeepsCompatibleOutput(t *testing.T) {
 	report := fieldReport(domain.Coverage{FilesScanned: 3, ManifestsScanned: 1, TotalBatches: 1, CompletedBatches: 1})
 	md := renderMarkdown(t, RenderOptions{}, report)
-	for _, absent := range []string{"Files not evaluated (batch failed)", "Context not included (budget)"} {
+	for _, absent := range []string{"Files not evaluated (batch failed)", "Context omitted from specific batches (budget)"} {
 		if strings.Contains(md, absent) {
 			t.Fatalf("empty section %q must be omitted:\n%s", absent, md)
 		}
@@ -196,8 +279,10 @@ func TestSARIFRedalertCoveragePropertiesAdditive(t *testing.T) {
 					FailedBatchFiles []string `json:"failedBatchFiles"`
 					ContextFiles     int      `json:"contextFiles"`
 					ContextOmitted   []struct {
-						Path   string `json:"path"`
-						Reason string `json:"reason"`
+						Path                 string `json:"path"`
+						Reason               string `json:"reason"`
+						BatchIndexes         []int  `json:"batchIndexes"`
+						IncludedBatchIndexes []int  `json:"includedBatchIndexes"`
 					} `json:"contextOmitted"`
 				} `json:"redalertCoverage"`
 			} `json:"properties"`
@@ -212,7 +297,9 @@ func TestSARIFRedalertCoveragePropertiesAdditive(t *testing.T) {
 		t.Fatalf("coverage counts mismatch: %+v", cov)
 	}
 	if len(cov.FailedBatchFiles) != 2 || len(cov.ContextOmitted) != 1 ||
-		cov.ContextOmitted[0].Reason != "context_budget_exceeded" {
+		cov.ContextOmitted[0].Reason != "context_budget_exceeded" ||
+		len(cov.ContextOmitted[0].BatchIndexes) != 1 || cov.ContextOmitted[0].BatchIndexes[0] != 2 ||
+		len(cov.ContextOmitted[0].IncludedBatchIndexes) != 1 || cov.ContextOmitted[0].IncludedBatchIndexes[0] != 1 {
 		t.Fatalf("failed/context lists mismatch: %+v", cov)
 	}
 	if len(run.Results) != 1 || run.Results[0]["ruleId"] != "CWE-1" {
@@ -225,8 +312,13 @@ func TestRedactReportRedactsFailedBatchAndContextPaths(t *testing.T) {
 	redactor := domain.NewRedactor(secret)
 	in := domain.ConsolidatedReport{Coverage: domain.Coverage{
 		FailedBatchFiles: []string{"fail/" + secret + ".java"},
-		ContextOmitted: []domain.SkippedFile{
-			{Path: "ctx/" + secret + ".java", Reason: domain.SkipReasonContextBudget},
+		ContextOmitted: []domain.ContextOmission{
+			{
+				Path:                 "ctx/" + secret + ".java",
+				Reason:               domain.SkipReasonContextBudget,
+				BatchIndexes:         []int{2},
+				IncludedBatchIndexes: []int{1},
+			},
 		},
 	}}
 
@@ -237,10 +329,18 @@ func TestRedactReportRedactsFailedBatchAndContextPaths(t *testing.T) {
 	if strings.Contains(out.Coverage.ContextOmitted[0].Path, secret) {
 		t.Fatal("context omitted path leaked the secret")
 	}
+	if !reflect.DeepEqual(out.Coverage.ContextOmitted[0].BatchIndexes, []int{2}) ||
+		!reflect.DeepEqual(out.Coverage.ContextOmitted[0].IncludedBatchIndexes, []int{1}) {
+		t.Fatalf("context omitted indexes changed: %+v", out.Coverage.ContextOmitted[0])
+	}
 	// The caller's slices must not be mutated.
 	if in.Coverage.FailedBatchFiles[0] != "fail/"+secret+".java" ||
 		in.Coverage.ContextOmitted[0].Path != "ctx/"+secret+".java" {
 		t.Fatal("input coverage mutated")
+	}
+	out.Coverage.ContextOmitted[0].BatchIndexes[0] = 99
+	if in.Coverage.ContextOmitted[0].BatchIndexes[0] != 2 {
+		t.Fatal("input batch index slice was aliased")
 	}
 
 	for _, format := range []string{FormatJSON, FormatMarkdown, FormatTerminal, FormatSARIF} {

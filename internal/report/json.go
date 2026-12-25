@@ -93,8 +93,9 @@ type jsonCoverage struct {
 	Skipped          []jsonSkipped `json:"skipped"`
 	// NotEvaluated is always present and never null (empty array when none).
 	NotEvaluated []jsonSkipped `json:"notEvaluated"`
-	// ContextOmitted lists context candidates left out by the budget; always an array, never null.
-	ContextOmitted []jsonSkipped `json:"contextOmitted"`
+	// ContextOmitted lists context candidates left out by the budget in at least
+	// one eligible batch; always an array, never null.
+	ContextOmitted []jsonContextOmission `json:"contextOmitted"`
 }
 
 // jsonAnalysisCoverage mirrors the engine's analysisCoverage block (camelCase).
@@ -140,6 +141,16 @@ type jsonDiagnostics struct {
 type jsonSkipped struct {
 	Path   string `json:"path"`
 	Reason string `json:"reason"`
+}
+
+// jsonContextOmission is one context candidate omitted in specific batches.
+// BatchIndexes lists the omitted batches; IncludedBatchIndexes lists every
+// batch where the file is present as primary or context. Both are always arrays.
+type jsonContextOmission struct {
+	Path                 string `json:"path"`
+	Reason               string `json:"reason"`
+	BatchIndexes         []int  `json:"batchIndexes"`
+	IncludedBatchIndexes []int  `json:"includedBatchIndexes"`
 }
 
 type jsonError struct {

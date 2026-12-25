@@ -1,6 +1,8 @@
 package ast
 
 import (
+	"strings"
+
 	sitter "github.com/smacker/go-tree-sitter"
 
 	"github.com/redalertbotai/cli/internal/domain"
@@ -8,9 +10,14 @@ import (
 
 // extractJava collects import declarations, public types and methods, Spring
 // stereotype annotations that determine the file role, annotation names and
-// literal route strings.
+// literal route strings. It also marks files that declare route mappings so the
+// packer can tell server controllers from HTTP clients that only carry URL
+// literals.
 func extractJava(root *sitter.Node, content []byte) fileFacts {
 	var f fileFacts
+	var annotationNames []string
+	hasRouteMapping := false
+	hasFeignClient := false
 	walk(root, func(n *sitter.Node) {
 		switch n.Type() {
 		case "import_declaration":
@@ -27,9 +34,15 @@ func extractJava(root *sitter.Node, content []byte) fileFacts {
 			}
 		case "marker_annotation", "annotation":
 			name := annotationSimpleName(fieldText(n, "name", content))
-			f.roles = append(f.roles, javaAnnotationRole(name))
 			if name != "" {
 				f.annotations = append(f.annotations, name)
+				annotationNames = append(annotationNames, name)
+			}
+			if name == "FeignClient" {
+				hasFeignClient = true
+			}
+			if isJavaRouteMapping(name) {
+				hasRouteMapping = true
 			}
 		case "string_literal":
 			if r := routeLiteral(n.Content(content)); r != "" {
@@ -37,7 +50,30 @@ func extractJava(root *sitter.Node, content []byte) fileFacts {
 			}
 		}
 	})
+	for _, imp := range f.imports {
+		if imp == "org.springframework.cloud.openfeign.FeignClient" || strings.HasSuffix(imp, ".FeignClient") {
+			hasFeignClient = true
+		}
+	}
+	for _, name := range annotationNames {
+		if hasFeignClient && isJavaRouteMapping(name) {
+			continue
+		}
+		if role := javaAnnotationRole(name); role != "" {
+			f.roles = append(f.roles, role)
+		}
+	}
+	f.routeDefining = hasRouteMapping && !hasFeignClient
 	return f
+}
+
+func isJavaRouteMapping(name string) bool {
+	switch name {
+	case "RequestMapping", "GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping":
+		return true
+	default:
+		return false
+	}
 }
 
 // javaImportPath returns the imported qualified name, without the static keyword,

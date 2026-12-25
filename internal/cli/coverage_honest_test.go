@@ -78,9 +78,9 @@ func TestBuildCoverageSeparatesScopeFromAnalyzed(t *testing.T) {
 func TestBuildCoverageContextCountsAndOmitted(t *testing.T) {
 	result, plan := honestCoverageFixture()
 	plan.Batches[1].Files = append(plan.Batches[1].Files, domain.BatchFile{Path: "src/guard/Filter.java", Context: true})
-	plan.ContextOmitted = []domain.SkippedFile{
-		{Path: "docs/zz.md", Reason: domain.SkipReasonContextBudget},
-		{Path: "config/a.yaml", Reason: domain.SkipReasonContextBudget},
+	plan.ContextOmitted = []domain.ContextOmission{
+		{Path: "docs/zz.md", Reason: domain.SkipReasonContextBudget, BatchIndexes: []int{12}, IncludedBatchIndexes: []int{1}},
+		{Path: "config/a.yaml", Reason: domain.SkipReasonContextBudget, BatchIndexes: []int{3}},
 	}
 	var results []domain.BatchResult
 	for idx := 1; idx <= 12; idx++ {
@@ -92,9 +92,9 @@ func TestBuildCoverageContextCountsAndOmitted(t *testing.T) {
 	if got.ContextFiles != 1 {
 		t.Errorf("ContextFiles = %d, want 1 (distinct paths, not copies)", got.ContextFiles)
 	}
-	want := []domain.SkippedFile{
-		{Path: "config/a.yaml", Reason: domain.SkipReasonContextBudget},
-		{Path: "docs/zz.md", Reason: domain.SkipReasonContextBudget},
+	want := []domain.ContextOmission{
+		{Path: "config/a.yaml", Reason: domain.SkipReasonContextBudget, BatchIndexes: []int{3}},
+		{Path: "docs/zz.md", Reason: domain.SkipReasonContextBudget, BatchIndexes: []int{12}, IncludedBatchIndexes: []int{1}},
 	}
 	if !reflect.DeepEqual(got.ContextOmitted, want) {
 		t.Errorf("ContextOmitted = %+v, want %+v", got.ContextOmitted, want)
@@ -169,7 +169,11 @@ func TestRenderDryRunShowsContextAndOmitted(t *testing.T) {
 				{Path: "src/Filter.java", Role: domain.RoleService, SizeBytes: 20, Context: true},
 			},
 		}},
-		ContextOmitted: []domain.SkippedFile{{Path: "docs/big.md", Reason: domain.SkipReasonContextBudget}},
+		ContextOmitted: []domain.ContextOmission{{
+			Path:         "docs/big.md",
+			Reason:       domain.SkipReasonContextBudget,
+			BatchIndexes: []int{1},
+		}},
 	}
 	var buf bytes.Buffer
 	if err := renderDryRun(&buf, result, plan, 250000); err != nil {
@@ -180,8 +184,9 @@ func TestRenderDryRunShowsContextAndOmitted(t *testing.T) {
 		"Batch 1/1: files=1 context=1 manifests=0 chars=900/250000",
 		"context: true",
 		"Coverage: primary files 1/2 in batches; context files 1 distinct; manifests 0/0 attached",
-		"Context omitted (budget): 1",
-		"docs/big.md",
+		"  context omitted (budget): 1",
+		"Context omitted from specific batches (budget): 1",
+		"docs/big.md: omitted in batches: 1; not included in any batch",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dry-run missing %q:\n%s", want, out)
@@ -209,7 +214,10 @@ func TestRenderDryRunLegacyPlanWithoutContext(t *testing.T) {
 	if !strings.Contains(out, "Batch 1/1: files=1 context=0 manifests=0") {
 		t.Errorf("legacy batch line changed:\n%s", out)
 	}
-	if !strings.Contains(out, "Context omitted (budget): 0") {
+	if !strings.Contains(out, "  context omitted (budget): 0") {
+		t.Errorf("missing empty per-batch omission line:\n%s", out)
+	}
+	if !strings.Contains(out, "Context omitted from specific batches (budget): 0") {
 		t.Errorf("missing empty omission section:\n%s", out)
 	}
 }
