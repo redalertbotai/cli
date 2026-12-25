@@ -103,14 +103,15 @@ func Resolve(flags Flags, getenv EnvFunc) (Resolved, error) {
 	out.LLM = llm
 
 	// Report language: flag > env > file > default. Aliases are normalized to
-	// the canonical identifier sent to the API and used by renderers.
+	// the canonical identifier sent to the API and used by renderers;
+	// unsupported values fall back to English.
 	langRaw := pick(flags.Lang, getenv(LangEnvVar), fileCfg.Lang)
 	if langRaw == "" {
 		out.Lang = domain.DefaultLanguage
 	} else {
 		lang, err := domain.NormalizeLanguage(langRaw)
 		if err != nil {
-			return Resolved{}, fmt.Errorf("language: %w", err)
+			lang = domain.DefaultLanguage
 		}
 		out.Lang = lang
 	}

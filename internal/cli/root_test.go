@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"github.com/redalertbotai/cli/internal/domain"
 )
 
@@ -112,6 +114,82 @@ func TestReportErrorRedactsSecrets(t *testing.T) {
 type errLeak string
 
 func (e errLeak) Error() string { return string(e) }
+
+func TestRootPreRunInstallsConsole(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+	root := newRootCommand(domain.NewRedactor())
+
+	var installed *consoleWriter
+	probe := &cobra.Command{
+		Use: "probe-console",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			installed = consoleFrom(cmd.Context())
+			return nil
+		},
+	}
+	root.AddCommand(probe)
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"probe-console"})
+
+	if err := root.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("ExecuteContext() error = %v", err)
+	}
+	if installed == nil {
+		t.Fatal("PersistentPreRunE did not install a consoleWriter in the context")
+	}
+}
+
+func TestRootQuietVerboseStillSelectLogLevel(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		args   []string
+		logs   bool
+		debugs bool
+	}{
+		{name: "verbose logs debug", args: []string{"--verbose"}, logs: true, debugs: true},
+		{name: "default logs info no debug", args: nil, logs: true, debugs: false},
+		{name: "quiet suppresses info", args: []string{"--quiet"}, logs: false, debugs: false},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout, stderr bytes.Buffer
+			root := newRootCommand(domain.NewRedactor())
+			probe := &cobra.Command{
+				Use: "probe-loglevel",
+				RunE: func(cmd *cobra.Command, _ []string) error {
+					logger := LoggerFrom(cmd.Context())
+					logger.Info("info-probe")
+					logger.Debug("debug-probe")
+					return nil
+				},
+			}
+			root.AddCommand(probe)
+			root.SetOut(&stdout)
+			root.SetErr(&stderr)
+			root.SetArgs(append(append([]string{}, tt.args...), "probe-loglevel"))
+
+			if err := root.ExecuteContext(context.Background()); err != nil {
+				t.Fatalf("ExecuteContext() error = %v", err)
+			}
+
+			out := stderr.String()
+			if gotInfo := strings.Contains(out, "info-probe"); gotInfo != tt.logs {
+				t.Fatalf("info probe present = %v, want %v (stderr=%q)", gotInfo, tt.logs, out)
+			}
+			if gotDebug := strings.Contains(out, "debug-probe"); gotDebug != tt.debugs {
+				t.Fatalf("debug probe present = %v, want %v (stderr=%q)", gotDebug, tt.debugs, out)
+			}
+		})
+	}
+}
 
 func TestNewRedactorFromEnvIncludesLLMAPIKey(t *testing.T) {
 	const secret = "sk-llm-env-secret-42"

@@ -59,9 +59,12 @@ include source code or credentials.`,
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			logger := newLogger(cmd.ErrOrStderr(), logLevel(verbose, quiet), redactor)
+			cw := newConsoleWriter(cmd.ErrOrStderr(), isTerminalWriter(cmd.ErrOrStderr()))
+			logger := newLogger(cw, logLevel(verbose, quiet), redactor)
 			ctx := withRedactor(cmd.Context(), redactor)
-			cmd.SetContext(withLogger(ctx, logger))
+			ctx = withLogger(ctx, logger)
+			ctx = withConsole(ctx, cw)
+			cmd.SetContext(ctx)
 			return nil
 		},
 	}

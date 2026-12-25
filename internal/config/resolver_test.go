@@ -224,26 +224,35 @@ func TestResolveLanguagePrecedenceAndNormalization(t *testing.T) {
 	})
 }
 
-func TestResolveRejectsUnsupportedLanguage(t *testing.T) {
+func TestResolveFallsBackToEnglishForUnsupportedLanguage(t *testing.T) {
 	t.Run("flag", func(t *testing.T) {
 		env := map[string]string{HomeEnvVar: t.TempDir()}
-		_, err := Resolve(Flags{Lang: "fr"}, fakeEnv(env))
-		if err == nil || !strings.Contains(err.Error(), `unsupported language "fr"`) {
-			t.Fatalf("error = %v, want unsupported language error", err)
+		got, err := Resolve(Flags{Lang: "fr"}, fakeEnv(env))
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if got.Lang != "en" {
+			t.Fatalf("Lang = %q, want en", got.Lang)
 		}
 	})
 	t.Run("env", func(t *testing.T) {
 		env := map[string]string{HomeEnvVar: t.TempDir(), LangEnvVar: "es"}
-		_, err := Resolve(Flags{}, fakeEnv(env))
-		if err == nil || !strings.Contains(err.Error(), `unsupported language "es"`) {
-			t.Fatalf("error = %v, want unsupported language error", err)
+		got, err := Resolve(Flags{}, fakeEnv(env))
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if got.Lang != "en" {
+			t.Fatalf("Lang = %q, want en", got.Lang)
 		}
 	})
 	t.Run("file", func(t *testing.T) {
 		env := writeConfigFile(t, "lang: de\n")
-		_, err := Resolve(Flags{}, fakeEnv(env))
-		if err == nil || !strings.Contains(err.Error(), `unsupported language "de"`) {
-			t.Fatalf("error = %v, want unsupported language error", err)
+		got, err := Resolve(Flags{}, fakeEnv(env))
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if got.Lang != "en" {
+			t.Fatalf("Lang = %q, want en", got.Lang)
 		}
 	})
 }

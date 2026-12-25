@@ -213,8 +213,9 @@ func normalizeSeverity(raw string) (sev domain.Severity, unknown bool) {
 
 // findingsFromWire converts AnalysisResponse.items into domain findings. An
 // unknown severity does not fail the batch: the finding is preserved with
-// domain.SeverityNone, and one technical warning is logged per call.
-func findingsFromWire(items []analysisFindingWire) []domain.Finding {
+// domain.SeverityNone, and one technical warning is logged per call to the
+// injected logger (nil discards the warning).
+func findingsFromWire(items []analysisFindingWire, logger *slog.Logger) []domain.Finding {
 	out := make([]domain.Finding, 0, len(items))
 	unknown := false
 	for _, it := range items {
@@ -234,7 +235,7 @@ func findingsFromWire(items []analysisFindingWire) []domain.Finding {
 		})
 	}
 	if unknown {
-		slog.Warn("unknown severity from backend", "code", unknownSeverityCode)
+		loggerOrDefault(logger).Warn("unknown severity from backend", "code", unknownSeverityCode)
 	}
 	return out
 }
@@ -245,7 +246,7 @@ func findingsFromWire(items []analysisFindingWire) []domain.Finding {
 // description stays empty instead of being silently replaced. A missing or null
 // list yields an empty, non-nil slice so the JSON output is always []. Unknown
 // severities follow the same fallback as findingsFromWire.
-func dependenciesFromWire(deps []analysisDependencyWire) []domain.DependencyVulnerability {
+func dependenciesFromWire(deps []analysisDependencyWire, logger *slog.Logger) []domain.DependencyVulnerability {
 	out := make([]domain.DependencyVulnerability, 0, len(deps))
 	unknown := false
 	for _, d := range deps {
@@ -263,7 +264,7 @@ func dependenciesFromWire(deps []analysisDependencyWire) []domain.DependencyVuln
 		})
 	}
 	if unknown {
-		slog.Warn("unknown severity from backend", "code", unknownSeverityCode)
+		loggerOrDefault(logger).Warn("unknown severity from backend", "code", unknownSeverityCode)
 	}
 	return out
 }

@@ -112,9 +112,11 @@ func TestValidateAllowsOnlineMarkdownSARIFAndOut(t *testing.T) {
 			t.Errorf("validate(lang=%s) = %v, want nil", lang, err)
 		}
 	}
-	bad := base
-	bad.lang = "fr"
-	if err := bad.validate(); err == nil {
-		t.Error("validate(lang=fr) = nil, want unsupported language error")
+	// Unsupported values are accepted here and fall back to English during
+	// language resolution.
+	fallback := base
+	fallback.lang = "fr"
+	if err := fallback.validate(); err != nil {
+		t.Errorf("validate(lang=fr) = %v, want nil (fallback to en)", err)
 	}
 }

@@ -127,8 +127,8 @@ func (c *Client) fetchAnalysis(ctx context.Context, uuid string, deadline time.T
 			AnalysisUUID:     uuid,
 			Status:           wire.Status,
 			Duration:         time.Duration(wire.DurationMs) * time.Millisecond,
-			Findings:         findingsFromWire(wire.Items),
-			Dependencies:     dependenciesFromWire(wire.Dependencies),
+			Findings:         findingsFromWire(wire.Items, c.logger()),
+			Dependencies:     dependenciesFromWire(wire.Dependencies, c.logger()),
 			AnalysisCoverage: coverageFromWire(wire.AnalysisCoverage),
 		}, statusCompleted, nil
 	}

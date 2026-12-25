@@ -63,3 +63,24 @@ func LoggerFrom(ctx context.Context) *slog.Logger {
 	}
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
+
+// consoleKey is the context key under which the command consoleWriter is stored.
+type consoleKey struct{}
+
+// withConsole stores cw in ctx.
+func withConsole(ctx context.Context, cw *consoleWriter) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, consoleKey{}, cw)
+}
+
+// consoleFrom returns the consoleWriter installed by the root command for ctx,
+// or nil when none is present.
+func consoleFrom(ctx context.Context) *consoleWriter {
+	if ctx == nil {
+		return nil
+	}
+	cw, _ := ctx.Value(consoleKey{}).(*consoleWriter)
+	return cw
+}

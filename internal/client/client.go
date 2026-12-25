@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -59,6 +60,13 @@ type Options struct {
 	MaxRateWait        time.Duration
 	Concurrency        int
 	DisableCompression bool
+	// Logger receives structured diagnostics from the client. Nil discards them.
+	Logger *slog.Logger
+	// Progress receives cumulative progress events during a batch run. Nil is a
+	// no-op. It may be called from several goroutines at once, so implementations
+	// must be safe for concurrent use and must not block. The client never
+	// passes file content, paths, headers or credentials through it.
+	Progress func(ProgressEvent)
 }
 
 // Client calls the Red Alert Bot API. Its API key is held in memory only and
@@ -94,8 +102,9 @@ func New(baseURL *url.URL, apiKey, userAgent string, opts Options) *Client {
 }
 
 // WithConcurrency returns a shallow copy of c with the worker-pool limit set to
-// n. n <= 0 selects the default. The copy shares the HTTPDoer, Clock and Sleeper
-// with the original, and the original is never modified. Call it before
+// n. n <= 0 selects the default. The copy shares the HTTPDoer, Clock, Sleeper,
+// Logger and Progress callback with the original, and the original is never
+// modified. Call it before
 // RunBatches: the copy is meant to be used for the batch run that follows the
 // auth handshake, not while another run is in progress.
 func (c *Client) WithConcurrency(n int) *Client {
@@ -167,7 +176,36 @@ func (o Options) withDefaults() Options {
 	if o.HTTPDoer == nil {
 		o.HTTPDoer = newDoer(o.Concurrency)
 	}
+	o.Logger = loggerOrDefault(o.Logger)
 	return o
+}
+
+// loggerOrDefault returns logger, or a discard logger when logger is nil. It
+// never touches the global slog default, so a library or test client without an
+// injected logger cannot leak diagnostics to the process stderr.
+func loggerOrDefault(logger *slog.Logger) *slog.Logger {
+	if logger == nil {
+		return slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return logger
+}
+
+// logger returns the client's injected logger, or a discard logger when none
+// was configured. It is never nil.
+func (c *Client) logger() *slog.Logger {
+	if c == nil {
+		return loggerOrDefault(nil)
+	}
+	return loggerOrDefault(c.opts.Logger)
+}
+
+// progress returns the client's injected progress callback, or nil when none
+// was configured.
+func (c *Client) progress() ProgressFunc {
+	if c == nil {
+		return nil
+	}
+	return c.opts.Progress
 }
 
 func effectiveConcurrency(n int) int {
