@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -489,6 +490,7 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		Stacks:    meta.DetectedStacks,
 		Duration:  clk.Now().Sub(start),
 	})
+	logAnalysisCoverage(logger, consolidated.AnalysisCoverage)
 
 	// The progress line is finished before a stdout report is rendered so no
 	// progress text can reach stdout and no partial line survives next to the
@@ -576,6 +578,39 @@ func batchFailuresFromError(err error) []domain.BatchFailure {
 		return runErr.Failures
 	}
 	return []domain.BatchFailure{{Code: "ERROR", Message: err.Error()}}
+}
+
+// logAnalysisCoverage emits the engine knowledge and SCA telemetry at debug
+// level, so it is visible only with --verbose. The report renderers intentionally
+// omit this internal telemetry from the default output. Only counters and
+// categorical metadata are logged; no source code, payload or secret is ever
+// emitted, and the logger redacts the string fields defensively.
+func logAnalysisCoverage(logger *slog.Logger, ac *domain.AnalysisCoverage) {
+	if logger == nil || ac == nil {
+		return
+	}
+	k := ac.Knowledge
+	logger.Debug("engine knowledge coverage",
+		"enabled", k.Enabled,
+		"degraded", k.Degraded,
+		"queries", k.Queries,
+		"chunks", k.Chunks,
+		"surface_categories", k.SurfaceCategories,
+		"checklist_contexts", k.Checklists.Contexts,
+		"checklist_stack_items", k.Checklists.StackItems,
+		"checklist_stack_ids", k.Checklists.StackIDs,
+	)
+	s := ac.Sca
+	logger.Debug("engine SCA coverage",
+		"status", s.Status,
+		"manifests", s.Manifests,
+		"dependencies_extracted", s.DependenciesExtracted,
+		"dependencies_queried", s.DependenciesQueried,
+		"advisory_db_ingested_at", s.AdvisoryDBIngestedAt,
+		"covered_ecosystems", s.CoveredEcosystems,
+		"observed_ecosystems", s.ObservedEcosystems,
+		"uncovered_ecosystems", s.UncoveredEcosystems,
+	)
 }
 
 // aggregateBatchResults flattens the completed batch results into the raw

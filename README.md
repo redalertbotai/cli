@@ -404,7 +404,15 @@ not-evaluated files, so a clean result is never mistaken for full coverage.
 The server's `analysisCoverage` block, when present, describes what the engine
 evaluated: knowledge sources and checklists (`knowledge`), SCA status with
 covered, observed and uncovered ecosystems and the advisory database ingestion
-time (`sca`), and parser diagnostics (`diagnostics`). Coverage is per ecosystem:
+time (`sca`), and parser diagnostics (`diagnostics`).
+
+The Markdown and terminal reports stay focused on the scan result. Engine
+knowledge telemetry (queries, chunks, surface categories and checklists) and the
+advisory database ingestion time are not printed there; they are available only
+in the `--verbose` diagnostic logs. The SCA section shows a friendly status
+(`Completed`, `Partial` or `Unavailable`), the manifest and verified-dependency
+counts, and, only when some discovered ecosystem has no advisory coverage, a note
+naming those ecosystems. Coverage is per ecosystem:
 
 - If SCA reports an observed ecosystem that is **not covered** (for example
   `go`), the report states that SCA did not evaluate it and draws no conclusion
@@ -413,6 +421,9 @@ time (`sca`), and parser diagnostics (`diagnostics`). Coverage is per ecosystem:
   the report says no known vulnerabilities were found in the covered manifests.
 - If the server omits `analysisCoverage` (older API), the report uses the generic
   SCA text and does not invent coverage.
+
+The `analysisCoverage` block is still published in full in the JSON and SARIF
+outputs, so machine consumers keep the complete engine metadata.
 
 #### JSON report fields
 

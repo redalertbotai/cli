@@ -339,8 +339,11 @@ func TestCoverageRenderingPortugueseLabels(t *testing.T) {
 	opts := RenderOptions{Lang: "pt-BR"}
 	md := renderMarkdown(t, opts, coverageReport(ac, nil))
 	for _, want := range []string{
-		"### Conhecimento e checklists",
 		"### Análise de composição de software (SCA)",
+		"- **Status do SCA:** Concluído",
+		"- **Manifestos SCA:** 1",
+		"- **Dependências verificadas:** 0",
+		"Os seguintes ecossistemas detectados no repositório ainda não possuem varredura automática de advisories: go.",
 		"### Diagnósticos",
 		"Aviso: 1 candidato(s) foram descartados durante a análise.",
 	} {
@@ -348,10 +351,131 @@ func TestCoverageRenderingPortugueseLabels(t *testing.T) {
 			t.Fatalf("pt-BR markdown missing %q:\n%s", want, md)
 		}
 	}
-	for _, forbidden := range []string{"Knowledge and checklists", "Software composition analysis"} {
+	for _, forbidden := range []string{
+		"Knowledge and checklists", "Software composition analysis",
+		"### Conhecimento e checklists", "Consultas de conhecimento",
+		"Trechos de conhecimento", "Categorias de superfície",
+		"Checklists (contextos", "Base de advisories ingerida em", "Ecossistemas cobertos",
+	} {
 		if strings.Contains(md, forbidden) {
-			t.Fatalf("pt-BR markdown contains English %q", forbidden)
+			t.Fatalf("pt-BR markdown contains removed telemetry %q:\n%s", forbidden, md)
 		}
+	}
+}
+
+// TestKnowledgeTelemetryOmittedFromDefaultReport proves the engine knowledge
+// telemetry is no longer rendered in the default Markdown and terminal output.
+func TestKnowledgeTelemetryOmittedFromDefaultReport(t *testing.T) {
+	ac := &domain.AnalysisCoverage{
+		Knowledge: domain.KnowledgeCoverage{
+			Enabled:           true,
+			Degraded:          true,
+			Queries:           9,
+			Chunks:            4,
+			SurfaceCategories: []string{"auth-surface"},
+			Checklists: domain.ChecklistCoverage{
+				Contexts: 2, StackItems: 5, StackIDs: []string{"stack-x"},
+			},
+		},
+		Sca: domain.ScaCoverage{Status: domain.ScaStatusOK, Manifests: 1, DependenciesQueried: 3},
+	}
+	report := coverageReport(ac, nil)
+	for _, lang := range []string{"en", "pt-BR"} {
+		opts := RenderOptions{Lang: lang}
+		for name, out := range map[string]string{
+			"markdown": renderMarkdown(t, opts, report),
+			"terminal": renderTerminal(t, opts, report),
+		} {
+			for _, forbidden := range []string{
+				"auth-surface", "stack-x", "Knowledge and checklists",
+				"Conhecimento e checklists", "Knowledge queries", "Consultas de conhecimento",
+				"Surface categories", "Categorias de superfície",
+			} {
+				if strings.Contains(out, forbidden) {
+					t.Fatalf("%s/%s leaked knowledge telemetry %q:\n%s", lang, name, forbidden, out)
+				}
+			}
+		}
+	}
+}
+
+// TestSCAFriendlyStatusLabels checks the SCA status is rendered as a friendly
+// Completed / Partial / Unavailable label instead of the raw engine status.
+func TestSCAFriendlyStatusLabels(t *testing.T) {
+	cases := []struct{ status, en, pt string }{
+		{domain.ScaStatusOK, "Completed", "Concluído"},
+		{domain.ScaStatusDegraded, "Partial", "Parcial"},
+		{domain.ScaStatusDisabled, "Unavailable", "Indisponível"},
+		{domain.ScaStatusSkipped, "Unavailable", "Indisponível"},
+		{"", "Unavailable", "Indisponível"},
+	}
+	for _, tc := range cases {
+		ac := &domain.AnalysisCoverage{Sca: domain.ScaCoverage{
+			Status: tc.status, Manifests: 1, DependenciesQueried: 2,
+		}}
+		report := coverageReport(ac, nil)
+		mdEN := renderMarkdown(t, RenderOptions{}, report)
+		if !strings.Contains(mdEN, "- **SCA status:** "+tc.en) {
+			t.Fatalf("en markdown missing SCA label %q for status %q:\n%s", tc.en, tc.status, mdEN)
+		}
+		termEN := renderTerminal(t, RenderOptions{}, report)
+		if !strings.Contains(termEN, "SCA status:") || !strings.Contains(termEN, tc.en) {
+			t.Fatalf("en terminal missing SCA label %q for status %q:\n%s", tc.en, tc.status, termEN)
+		}
+		mdPT := renderMarkdown(t, RenderOptions{Lang: "pt-BR"}, report)
+		if !strings.Contains(mdPT, "- **Status do SCA:** "+tc.pt) {
+			t.Fatalf("pt-BR markdown missing SCA label %q for status %q:\n%s", tc.pt, tc.status, mdPT)
+		}
+	}
+}
+
+// TestSCAUncoveredNoteOnlyWhenPresent ensures the friendly uncovered-ecosystem
+// note appears only when uncoveredEcosystems is non-empty, and that the
+// advisory database timestamp and covered-ecosystem list never render.
+func TestSCAUncoveredNoteOnlyWhenPresent(t *testing.T) {
+	ac := &domain.AnalysisCoverage{Sca: domain.ScaCoverage{
+		Status:               domain.ScaStatusOK,
+		Manifests:            1,
+		DependenciesQueried:  2,
+		AdvisoryDBIngestedAt: "2026-12-01T00:00:00Z",
+		CoveredEcosystems:    []string{"maven"},
+	}}
+	report := coverageReport(ac, nil)
+	for name, out := range map[string]string{
+		"markdown": renderMarkdown(t, RenderOptions{}, report),
+		"terminal": renderTerminal(t, RenderOptions{}, report),
+	} {
+		for _, forbidden := range []string{
+			"do not yet have automatic advisory scanning",
+			"advisory scanning", "Covered ecosystems", "Ecossistemas cobertos",
+			"Advisory database ingested at", "Base de advisories ingerida em",
+			"2026-12-01T00:00:00Z",
+		} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("%s contains unexpected SCA detail %q:\n%s", name, forbidden, out)
+			}
+		}
+	}
+}
+
+// TestCoverageManifestCountAlignsWithSCA checks the "Cobertura da Análise"
+// manifest count matches sca.manifests when engine coverage is present.
+func TestCoverageManifestCountAlignsWithSCA(t *testing.T) {
+	ac := &domain.AnalysisCoverage{Sca: domain.ScaCoverage{
+		Status: domain.ScaStatusOK, Manifests: 3, DependenciesQueried: 4,
+	}}
+	report := domain.Consolidate(domain.RawAnalysisResult{
+		Coverage:         domain.Coverage{FilesScanned: 1, ManifestsScanned: 1, TotalBatches: 1, CompletedBatches: 1},
+		AnalysisCoverage: ac,
+	}, domain.ReportMetadata{})
+
+	md := renderMarkdown(t, RenderOptions{}, report)
+	if !strings.Contains(md, "- **Manifests scanned:** 3") {
+		t.Fatalf("markdown manifest count not aligned with sca.manifests:\n%s", md)
+	}
+	term := renderTerminal(t, RenderOptions{}, report)
+	if !strings.Contains(term, "Manifests scanned: 3") {
+		t.Fatalf("terminal manifest count not aligned with sca.manifests:\n%s", term)
 	}
 }
 

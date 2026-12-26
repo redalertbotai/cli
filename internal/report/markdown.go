@@ -302,7 +302,7 @@ func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.
 	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageInScope, inScope)
 	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageAnalyzed, analyzed)
 	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageContextFiles, c.ContextFiles)
-	fmt.Fprintf(b, "- **%s:** %d\n", text.markdownManifests, c.ManifestsScanned)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.markdownManifests, analysisManifestCount(c, ac))
 	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownBatches, batchCoverageSummary(c, errs, text))
 	fmt.Fprintf(b, "- **%s:** %d\n\n", text.markdownSkipped, len(c.Skipped))
 
@@ -429,28 +429,19 @@ func writeMarkdownSkippedGroups(b *strings.Builder, files []domain.SkippedFile, 
 	}
 }
 
-// writeMarkdownAnalysisCoverage renders the engine coverage block: knowledge,
-// SCA and diagnostics. Only counts and states are written, never content.
+// writeMarkdownAnalysisCoverage renders the engine coverage block: SCA status,
+// manifest/dependency counters and diagnostics. Engine knowledge telemetry is
+// intentionally omitted from the report and kept only in --verbose diagnostics.
+// Only counts and states are written, never content.
 func writeMarkdownAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCoverage, text *reportCatalog) {
-	k := ac.Knowledge
-	fmt.Fprintf(b, "### %s\n\n", text.coverageKnowledgeTitle)
-	fmt.Fprintf(b, "- **%s:** %t\n", text.coverageKnowledgeEnabled, k.Enabled)
-	fmt.Fprintf(b, "- **%s:** %t\n", text.coverageKnowledgeDegraded, k.Degraded)
-	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageKnowledgeQueries, k.Queries)
-	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageKnowledgeChunks, k.Chunks)
-	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageKnowledgeSurface, listOrNone(k.SurfaceCategories, text))
-	fmt.Fprintf(b, "- **%s:** %d / %d / %s\n\n", text.coverageKnowledgeChecklists,
-		k.Checklists.Contexts, k.Checklists.StackItems, listOrNone(k.Checklists.StackIDs, text))
-
 	s := ac.Sca
 	fmt.Fprintf(b, "### %s\n\n", text.coverageScaTitle)
-	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaStatus, inlineOrDash(s.Status))
-	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaAdvisoryDB, inlineOrDash(advisoryTimestamp(s.AdvisoryDBIngestedAt, text)))
+	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaStatus, scaStatusLabel(s.Status, text))
 	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageScaManifests, s.Manifests)
-	fmt.Fprintf(b, "- **%s:** %d / %d\n", text.coverageScaExtracted, s.DependenciesExtracted, s.DependenciesQueried)
-	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaCovered, listOrNone(s.CoveredEcosystems, text))
-	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaObserved, listOrNone(s.ObservedEcosystems, text))
-	fmt.Fprintf(b, "- **%s:** %s\n\n", text.coverageScaUncovered, listOrNone(s.UncoveredEcosystems, text))
+	fmt.Fprintf(b, "- **%s:** %d\n\n", text.coverageScaDependencies, s.DependenciesQueried)
+	if list := sortedUniqueNonEmpty(s.UncoveredEcosystems); len(list) > 0 {
+		fmt.Fprintf(b, "%s\n\n", fmt.Sprintf(text.coverageScaUncoveredNoteFmt, joinSanitized(list, escapeMDInline)))
+	}
 
 	d := ac.Diagnostics
 	if d.CandidatesDropped > 0 || d.LineRangesAdjusted > 0 {
@@ -464,25 +455,28 @@ func writeMarkdownAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCovera
 	}
 }
 
-// advisoryTimestamp returns the timestamp, or the unknown label when empty.
-func advisoryTimestamp(ts string, text *reportCatalog) string {
-	if strings.TrimSpace(ts) == "" {
-		return text.coverageScaUnknown
+// scaStatusLabel maps the engine SCA status onto the user-facing label shown in
+// the report: Completed, Partial or Unavailable. Unknown and empty statuses are
+// reported as Unavailable rather than implying a conclusion.
+func scaStatusLabel(status string, text *reportCatalog) string {
+	switch status {
+	case domain.ScaStatusOK:
+		return text.coverageScaStatusDone
+	case domain.ScaStatusDegraded:
+		return text.coverageScaStatusPartial
+	default:
+		return text.coverageScaStatusUnavailable
 	}
-	return ts
 }
 
-// listOrNone joins sorted, escaped values with ", " or returns the none label.
-func listOrNone(in []string, text *reportCatalog) string {
-	list := sortedUniqueNonEmpty(in)
-	if len(list) == 0 {
-		return text.coverageNone
+// analysisManifestCount aligns the coverage manifest count with the SCA block.
+// When engine coverage is present, sca.manifests is authoritative; otherwise the
+// scanner's own count is used so legacy reports keep their numeric value.
+func analysisManifestCount(c domain.Coverage, ac *domain.AnalysisCoverage) int {
+	if ac != nil {
+		return ac.Sca.Manifests
 	}
-	escaped := make([]string, 0, len(list))
-	for _, v := range list {
-		escaped = append(escaped, escapeMDInline(v))
-	}
-	return strings.Join(escaped, ", ")
+	return c.ManifestsScanned
 }
 
 // neutralizeFences replaces every run of three backticks with a single

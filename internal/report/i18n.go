@@ -89,36 +89,28 @@ type reportCatalog struct {
 	markdownBatchPrefix  string
 
 	// Analysis coverage, SCA status and not-evaluated labels (shared by Markdown and Terminal).
-	coverageNotEvaluatedTitle   string
-	coverageNotEvaluatedNone    string
-	coverageNotEvaluatedCount   string
-	coverageKnowledgeTitle      string
-	coverageKnowledgeEnabled    string
-	coverageKnowledgeDegraded   string
-	coverageKnowledgeQueries    string
-	coverageKnowledgeChunks     string
-	coverageKnowledgeSurface    string
-	coverageKnowledgeChecklists string
-	coverageScaTitle            string
-	coverageScaStatus           string
-	coverageScaAdvisoryDB       string
-	coverageScaUnknown          string
-	coverageScaManifests        string
-	coverageScaExtracted        string
-	coverageScaCovered          string
-	coverageScaObserved         string
-	coverageScaUncovered        string
-	coverageDiagnosticsTitle    string
-	coverageDroppedWarnFmt      string
-	coverageRangeWarnFmt        string
-	coverageNone                string
-	scaStatusDegradedText       string
-	scaStatusDisabledText       string
-	scaStatusSkippedText        string
-	scaStatusUnknownText        string
-	scaUncoveredFmt             string
-	scaNoVulnsCoveredFmt        string
-	skippedMoreFmt              string
+	coverageNotEvaluatedTitle    string
+	coverageNotEvaluatedNone     string
+	coverageNotEvaluatedCount    string
+	coverageScaTitle             string
+	coverageScaStatus            string
+	coverageScaStatusDone        string
+	coverageScaStatusPartial     string
+	coverageScaStatusUnavailable string
+	coverageScaManifests         string
+	coverageScaDependencies      string
+	coverageScaUncoveredNoteFmt  string
+	coverageDiagnosticsTitle     string
+	coverageDroppedWarnFmt       string
+	coverageRangeWarnFmt         string
+	coverageNone                 string
+	scaStatusDegradedText        string
+	scaStatusDisabledText        string
+	scaStatusSkippedText         string
+	scaStatusUnknownText         string
+	scaUncoveredFmt              string
+	scaNoVulnsCoveredFmt         string
+	skippedMoreFmt               string
 
 	// Scope, analyzed/context and failed/omitted coverage labels (shared by Markdown and Terminal).
 	coverageInScope                   string
@@ -216,22 +208,14 @@ var englishCatalog = reportCatalog{
 	coverageNotEvaluatedTitle:         "Not evaluated (infrastructure and config not sent)",
 	coverageNotEvaluatedNone:          "No infrastructure or configuration files were left unevaluated.",
 	coverageNotEvaluatedCount:         "Not evaluated",
-	coverageKnowledgeTitle:            "Knowledge and checklists",
-	coverageKnowledgeEnabled:          "Knowledge enabled",
-	coverageKnowledgeDegraded:         "Knowledge degraded",
-	coverageKnowledgeQueries:          "Knowledge queries",
-	coverageKnowledgeChunks:           "Knowledge chunks",
-	coverageKnowledgeSurface:          "Surface categories",
-	coverageKnowledgeChecklists:       "Checklists (contexts / stack items / stack IDs)",
 	coverageScaTitle:                  "Software composition analysis (SCA)",
 	coverageScaStatus:                 "SCA status",
-	coverageScaAdvisoryDB:             "Advisory database ingested at",
-	coverageScaUnknown:                "unknown",
+	coverageScaStatusDone:             "Completed",
+	coverageScaStatusPartial:          "Partial",
+	coverageScaStatusUnavailable:      "Unavailable",
 	coverageScaManifests:              "SCA manifests",
-	coverageScaExtracted:              "Dependencies extracted / queried",
-	coverageScaCovered:                "Covered ecosystems",
-	coverageScaObserved:               "Observed ecosystems",
-	coverageScaUncovered:              "Uncovered ecosystems",
+	coverageScaDependencies:           "Dependencies verified",
+	coverageScaUncoveredNoteFmt:       "The following ecosystems detected in the repository do not yet have automatic advisory scanning: %s.",
 	coverageDiagnosticsTitle:          "Diagnostics",
 	coverageDroppedWarnFmt:            "Warning: %d candidate(s) were dropped during analysis.",
 	coverageRangeWarnFmt:              "Warning: %d line range(s) were adjusted during analysis.",
@@ -338,22 +322,14 @@ var ptBRCatalog = reportCatalog{
 	coverageNotEvaluatedTitle:         "Não avaliados (infraestrutura e config não enviados)",
 	coverageNotEvaluatedNone:          "Nenhum arquivo de infraestrutura ou configuração ficou sem avaliação.",
 	coverageNotEvaluatedCount:         "Não avaliados",
-	coverageKnowledgeTitle:            "Conhecimento e checklists",
-	coverageKnowledgeEnabled:          "Conhecimento habilitado",
-	coverageKnowledgeDegraded:         "Conhecimento degradado",
-	coverageKnowledgeQueries:          "Consultas de conhecimento",
-	coverageKnowledgeChunks:           "Trechos de conhecimento",
-	coverageKnowledgeSurface:          "Categorias de superfície",
-	coverageKnowledgeChecklists:       "Checklists (contextos / itens de stack / IDs de stack)",
 	coverageScaTitle:                  "Análise de composição de software (SCA)",
 	coverageScaStatus:                 "Status do SCA",
-	coverageScaAdvisoryDB:             "Base de advisories ingerida em",
-	coverageScaUnknown:                "desconhecido",
+	coverageScaStatusDone:             "Concluído",
+	coverageScaStatusPartial:          "Parcial",
+	coverageScaStatusUnavailable:      "Indisponível",
 	coverageScaManifests:              "Manifestos SCA",
-	coverageScaExtracted:              "Dependências extraídas / consultadas",
-	coverageScaCovered:                "Ecossistemas cobertos",
-	coverageScaObserved:               "Ecossistemas observados",
-	coverageScaUncovered:              "Ecossistemas não cobertos",
+	coverageScaDependencies:           "Dependências verificadas",
+	coverageScaUncoveredNoteFmt:       "Os seguintes ecossistemas detectados no repositório ainda não possuem varredura automática de advisories: %s.",
 	coverageDiagnosticsTitle:          "Diagnósticos",
 	coverageDroppedWarnFmt:            "Aviso: %d candidato(s) foram descartados durante a análise.",
 	coverageRangeWarnFmt:              "Aviso: %d intervalo(s) de linhas foram ajustados durante a análise.",
