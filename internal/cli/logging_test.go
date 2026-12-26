@@ -70,3 +70,46 @@ func TestLoggerFromContextReturnsInstalledLogger(t *testing.T) {
 		t.Fatal("LoggerFrom did not return the installed logger")
 	}
 }
+
+func TestLogAnalysisCoverageEmitsKnowledgeOnlyAtDebug(t *testing.T) {
+	t.Parallel()
+
+	ac := &domain.AnalysisCoverage{
+		Knowledge: domain.KnowledgeCoverage{
+			Enabled:           true,
+			Queries:           9,
+			Chunks:            4,
+			SurfaceCategories: []string{"auth-surface"},
+			Checklists:        domain.ChecklistCoverage{Contexts: 2, StackItems: 5, StackIDs: []string{"stack-x"}},
+		},
+		Sca: domain.ScaCoverage{
+			Status:               domain.ScaStatusOK,
+			Manifests:            1,
+			AdvisoryDBIngestedAt: "2026-12-01T00:00:00Z",
+			CoveredEcosystems:    []string{"maven"},
+			ObservedEcosystems:   []string{"go", "maven"},
+			UncoveredEcosystems:  []string{"go"},
+		},
+	}
+
+	var debug bytes.Buffer
+	logAnalysisCoverage(newLogger(&debug, slog.LevelDebug, domain.NewRedactor()), ac)
+	for _, want := range []string{
+		"engine knowledge coverage", "queries=9", "chunks=4", "auth-surface", "stack-x",
+		"engine SCA coverage", "advisory_db_ingested_at=2026-12-01T00:00:00Z", "uncovered_ecosystems",
+	} {
+		if !strings.Contains(debug.String(), want) {
+			t.Fatalf("debug log missing %q:\n%s", want, debug.String())
+		}
+	}
+
+	var info bytes.Buffer
+	logAnalysisCoverage(newLogger(&info, slog.LevelInfo, domain.NewRedactor()), ac)
+	if info.Len() != 0 {
+		t.Fatalf("coverage telemetry must be silent without --verbose:\n%s", info.String())
+	}
+
+	// Nil inputs must be no-ops.
+	logAnalysisCoverage(nil, ac)
+	logAnalysisCoverage(newLogger(&info, slog.LevelDebug, domain.NewRedactor()), nil)
+}
