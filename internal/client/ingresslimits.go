@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 
 	"github.com/redalertbotai/cli/internal/domain"
@@ -25,8 +24,14 @@ type ingressLimitsWire struct {
 // once per granted wait without consuming MaxRetries; when the budget is spent
 // it returns ErrRateLimited, and quota exhaustion returns ErrQuotaExceeded.
 // Other statuses return a generic error without body content.
+//
+// When Options.Progress is set, a non-quota 429 emits ProgressRateLimitWait
+// before sleeping and ProgressRateLimitEnd after the sleep returns (success or
+// cancellation). The local rate budget and the DEBUG log are unchanged. The
+// batch index is zero because ingress limits are a single pre-flight call.
 func (c *Client) CheckIngressLimits(ctx context.Context) (domain.IngressLimits, error) {
 	budget := rateBudget{max: c.opts.MaxRateWait}
+	progress := c.progress()
 	for {
 		limits, rl, err := c.fetchIngressLimits(ctx)
 		if err != nil {
@@ -42,14 +47,17 @@ func (c *Client) CheckIngressLimits(ctx context.Context) (domain.IngressLimits, 
 		if !budget.afford(wait) {
 			return domain.IngressLimits{}, fmt.Errorf("check ingress limits: %w", domain.ErrRateLimited)
 		}
-		slog.Info("rate limited; retrying ingress limits",
+		c.logger().Debug("rate limited; retrying ingress limits",
 			"rate_limited", true,
 			"rate_limit_wait_ms", wait.Milliseconds(),
 			"rate_limit_limit", rl.limit,
 			"code", rl.code,
 		)
-		if err := c.opts.Sleeper.Sleep(ctx, wait); err != nil {
-			return domain.IngressLimits{}, fmt.Errorf("check ingress limits: wait aborted: %w", err)
+		progress.emit(ProgressEvent{Kind: ProgressRateLimitWait, Wait: wait})
+		sleepErr := c.opts.Sleeper.Sleep(ctx, wait)
+		progress.emit(ProgressEvent{Kind: ProgressRateLimitEnd})
+		if sleepErr != nil {
+			return domain.IngressLimits{}, fmt.Errorf("check ingress limits: wait aborted: %w", sleepErr)
 		}
 		budget.spend(wait)
 	}

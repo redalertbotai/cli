@@ -70,12 +70,12 @@ func TestWireGoldenCompleteFixtureDecodesWithoutLoss(t *testing.T) {
 	}
 
 	wire := decodeAnalysisFixture(t, "analysis_complete.json")
-	findings := findingsFromWire(wire.Items)
+	findings := findingsFromWire(wire.Items, discardTestLogger())
 	if len(findings) != 1 || findings[0].Impact != "permite bypass de autorização" {
 		t.Fatalf("impact not preserved: %+v", findings)
 	}
 
-	deps := dependenciesFromWire(wire.Dependencies)
+	deps := dependenciesFromWire(wire.Dependencies, discardTestLogger())
 	if len(deps) != 1 {
 		t.Fatalf("dependencies = %d, want 1", len(deps))
 	}
@@ -121,12 +121,12 @@ func TestWireGoldenLegacyFixtureHasNoCoverageAndKeepsEmptyLists(t *testing.T) {
 		t.Fatalf("legacy AnalysisCoverage = %+v, want nil", cov)
 	}
 
-	findings := findingsFromWire(wire.Items)
+	findings := findingsFromWire(wire.Items, discardTestLogger())
 	if len(findings) != 1 || findings[0].Impact != "" {
 		t.Fatalf("legacy finding impact = %q, want empty", findings[0].Impact)
 	}
 
-	deps := dependenciesFromWire(wire.Dependencies)
+	deps := dependenciesFromWire(wire.Dependencies, discardTestLogger())
 	if len(deps) != 1 {
 		t.Fatalf("legacy dependencies = %d, want 1", len(deps))
 	}
@@ -150,7 +150,7 @@ func TestWireGoldenLegacyFixtureHasNoCoverageAndKeepsEmptyLists(t *testing.T) {
 
 func TestWireGoldenScaUncoveredFixtureKeepsGoUncovered(t *testing.T) {
 	wire := decodeAnalysisFixture(t, "analysis_sca_uncovered.json")
-	if deps := dependenciesFromWire(wire.Dependencies); len(deps) != 0 || deps == nil {
+	if deps := dependenciesFromWire(wire.Dependencies, discardTestLogger()); len(deps) != 0 || deps == nil {
 		t.Fatalf("dependencies = %+v, want empty non-nil slice", deps)
 	}
 
@@ -183,10 +183,10 @@ func TestWireGoldenRenamedTagIsDetected(t *testing.T) {
 	if err := json.Unmarshal(renamed, &wire); err != nil {
 		t.Fatalf("decode renamed: %v", err)
 	}
-	if findings := findingsFromWire(wire.Items); findings[0].Impact != "" {
+	if findings := findingsFromWire(wire.Items, discardTestLogger()); findings[0].Impact != "" {
 		t.Fatal("impact survived a renamed key: the wire tag is not json:\"impact\"")
 	}
-	if deps := dependenciesFromWire(wire.Dependencies); deps[0].Ecosystem != "" {
+	if deps := dependenciesFromWire(wire.Dependencies, discardTestLogger()); deps[0].Ecosystem != "" {
 		t.Fatal("ecosystem survived a renamed key: the wire tag is not json:\"ecosystem\"")
 	}
 }

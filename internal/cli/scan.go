@@ -195,12 +195,37 @@ of batches, the scan aborts before any batch is submitted. Batch payloads of
 --no-compression is set; the --max-payload-chars budget always applies to the
 uncompressed JSON.
 
+During an online scan a friendly progress line is written to stderr (never to
+stdout, which carries the report). It shows the current phase (preparing,
+scanning, planning, analyzing, reporting), completed/total batches, a
+percentage, completed/failed/pending counters, any active rate-limit wait with
+its remaining time, and retry rounds. On an interactive terminal the line is
+updated in place; on a non-TTY stream (CI, redirected file) complete lines are
+emitted without carriage returns. --quiet disables the progress entirely and
+--lang (en or pt-BR; other values fall back to en) selects both the report and
+the progress labels. When --out is set or stdout is redirected to a regular
+file, the final progress line shows where the report was created.
+
+HTTP 429 rate-limit responses are expected on plans with more analysis batches
+than the API burst: they do not consume quota. After the first non-quota 429
+the client switches to a single-flight pacing mode that submits one batch per
+learned window (retryAfterSeconds, then Retry-After) so workers do not stampede
+the server. --max-rate-wait bounds the wait each batch accumulates from 429
+responses it received itself; queueing and pacing time caused by other batches
+is not charged to it. A batch that exceeds its own budget fails with
+RATE_LIMITED and may be retried during the extra rounds selected by
+--retry-failed-batches. A quota 429 is terminal and is never retried, and an
+accepted batch (with an analysisUuid) is never resubmitted.
+
+Rate-limit and other technical diagnostics are logged at DEBUG level and are
+shown only with --verbose (always redacted); --quiet shows only warnings and
+errors on stderr and suppresses the progress. Secrets, source code, headers and
+payloads are never logged or shown in progress.
+
 Plans with more than 5 batches ask for confirmation on an interactive terminal;
 use --yes to skip the prompt. Curated infrastructure files (CI workflows, Dockerfiles, compose files,
 goreleaser config and scripts/*.sh|ps1) are not sent by default; they are
 listed as not evaluated in the coverage. Use --include-infra to analyze them.
---max-rate-wait bounds the total wait for each batch when the API answers
-HTTP 429; a wait that would exceed it fails that batch.
 
 The command exits with code 2 when findings meet
 or exceed --fail-on.
@@ -214,6 +239,8 @@ The API key is kept in memory for the invocation and is never persisted.`,
   redalert scan --include-project-docs --dry-run
   redalert scan --no-context-config --yes
   redalert scan --max-rate-wait 10m --retry-failed-batches 2 --yes
+  redalert scan --lang pt-br --yes
+  redalert scan --verbose --yes
   redalert scan --no-compression --yes`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -235,8 +262,8 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.BoolVar(&f.staged, flagStaged, false, "scan only files staged in the git index")
 	flags.StringVar(&f.failOn, flagFailOn, defaultFailOn, "lowest severity that makes the command fail: critical, high, medium, low or none")
 	flags.StringVar(&f.format, flagFormat, defaultFormat, "report format: terminal, markdown, json or sarif; terminal only for --dry-run")
-	flags.StringVar(&f.lang, flagLang, domain.DefaultLanguage, "report language: en or pt-BR (pt is normalized to pt-BR)")
-	flags.StringVar(&f.out, flagOut, "", "write the report to this file instead of stdout")
+	flags.StringVar(&f.lang, flagLang, domain.DefaultLanguage, "report and progress language: en or pt-BR (pt is normalized to pt-BR; other values fall back to en)")
+	flags.StringVar(&f.out, flagOut, "", "write the report to this file instead of stdout; the final status shows its path (also detected for redirected stdout on Unix)")
 	flags.StringVar(&f.apiURL, flagAPIURL, "", "Red Alert Bot API base URL (HTTPS, or localhost for tests)")
 	flags.Int64Var(&f.maxPayloadChars, flagMaxPayloadChars, defaultMaxPayloadChars, "maximum serialized JSON characters per analysis batch, including the request envelope, JSON escaping and array separators")
 	flags.Int64Var(&f.maxBatchChars, flagMaxBatchChars, 0, "explicit per-batch character budget; overrides the dynamic API limit only when lower (or when the API limit is unavailable); env REDALERT_MAX_BATCH_CHARS")
@@ -245,15 +272,15 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.StringVar(&f.llm.Model, flagLLMModel, "", "BYOK LLM model name; requires --llm-base-url and --llm-api-key")
 	flags.BoolVar(&f.dryRun, flagDryRun, false, "print the offline inventory without any network request")
 	flags.BoolVar(&f.noColor, flagNoColor, false, "disable ANSI colors in terminal reports")
-	flags.IntVar(&f.concurrency, flagConcurrency, defaultConcurrency, "analysis batches submitted in parallel, from 1 to 10")
+	flags.IntVar(&f.concurrency, flagConcurrency, defaultConcurrency, "analysis batches submitted in parallel (1 to 10) before any rate limit; after a non-quota HTTP 429 submissions are paced single-flight")
 	flags.DurationVar(&f.pollTimeout, flagPollTimeout, defaultPollTimeout, "maximum wait per polling phase (queue and processing) for each batch analysis")
-	flags.DurationVar(&f.maxRateWait, flagMaxRateWait, defaultMaxRateWait, "maximum total wait per batch for HTTP 429 rate-limit responses; must be positive")
+	flags.DurationVar(&f.maxRateWait, flagMaxRateWait, defaultMaxRateWait, "maximum own wait per batch on HTTP 429 rate-limit responses; queueing/pacing waits caused by other batches do not count toward this limit; must be positive")
 	flags.BoolVar(&f.includeInfra, flagIncludeInfra, false, "analyze curated infrastructure files (CI workflows, Dockerfiles, compose, goreleaser, scripts); without it they are listed as not evaluated")
 	flags.BoolVarP(&f.yes, flagYes, "y", false, "submit without the confirmation prompt when the plan has more than 5 batches")
 	flags.BoolVar(&f.noCompression, flagNoCompression, false, "send analysis batches as plain JSON without gzip Content-Encoding (troubleshooting and staging smokes)")
 	flags.BoolVar(&f.noContextConfig, flagNoContextConfig, false, "do not send curated configuration and wiring files (application, logging, framework configs); they are listed as not evaluated")
 	flags.BoolVar(&f.includeProjectDocs, flagIncludeProjectDocs, false, "send README.md and top-level docs/*.md as context-only files (never produce findings), capped at 32 KiB")
-	flags.IntVar(&f.retryFailedBatches, flagRetryFailedBatches, defaultRetryFailedBatches, "extra submission rounds for batches that failed transiently before an analysis was accepted, from 0 to 3; accepted batches are never resubmitted")
+	flags.IntVar(&f.retryFailedBatches, flagRetryFailedBatches, defaultRetryFailedBatches, "extra submission rounds for batches that failed transiently (RATE_LIMITED, 5xx, transport) before an analysis was accepted, from 0 to 3; the shared pacing is kept across rounds and accepted batches are never resubmitted")
 
 	cmd.MarkFlagsMutuallyExclusive(flagDiff, flagStaged)
 
@@ -300,13 +327,13 @@ func runScan(cmd *cobra.Command, deps scanDeps, f scanFlags) error {
 	)
 
 	if f.dryRun {
-		return runDryScan(cmd, f, scope, baseRef)
+		return runDryScan(cmd, f, resolved.Lang, scope, baseRef)
 	}
 	return runSubmitScan(cmd, deps, f, resolved, scope, baseRef)
 }
 
 // runDryScan prints the offline batch plan without any network request.
-func runDryScan(cmd *cobra.Command, f scanFlags, scope domain.ScanScope, baseRef string) error {
+func runDryScan(cmd *cobra.Command, f scanFlags, lang string, scope domain.ScanScope, baseRef string) error {
 	result, err := scanner.Scan(cmd.Context(), f.scanOptions(scope, baseRef))
 	if err != nil {
 		return fmt.Errorf("scan workspace: %w", err)
@@ -328,7 +355,13 @@ func runDryScan(cmd *cobra.Command, f scanFlags, scope domain.ScanScope, baseRef
 		"skipped", len(plan.Skipped),
 		"chars", plan.TotalChars,
 	)
-	return writeDryRunReport(cmd, f.out, result, plan, dryBudget)
+	if err := writeDryRunReport(cmd, f.out, result, plan, dryBudget); err != nil {
+		return err
+	}
+	if f.out != "" {
+		fmt.Fprintln(cmd.ErrOrStderr(), reportCreatedText(progressLabelsFor(lang), f.out))
+	}
+	return nil
 }
 
 // runSubmitScan scans the workspace, submits every batch, and prints the summary.
@@ -345,11 +378,20 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	if err != nil {
 		return fmt.Errorf("parse API URL: %w", err)
 	}
+
+	// The progress renderer owns every progress line; nil under --quiet so the
+	// nil-safe methods turn every call into a no-op and no progress is emitted.
+	ui := newScanProgressFor(cmd, deps, resolved.Lang)
+	defer ui.Finish()
+
+	ui.Phase(phasePreparing)
 	c := deps.newClient(endpoint, resolved.APIKey, "red-alert-bot-cli/"+Version, client.Options{
 		Concurrency:        f.concurrency,
 		PollTimeout:        f.pollTimeout,
 		MaxRateWait:        f.maxRateWait,
 		DisableCompression: f.noCompression,
+		Logger:             logger,
+		Progress:           ui.Event,
 	})
 
 	status, err := checkScanAuth(ctx, c)
@@ -379,6 +421,7 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		logger.Debug("ingress limits resolved", "max_diff_chars", limits.MaxDiffChars, "max_payload_chars", limits.MaxPayloadChars, "batch_chars", maxChars)
 	}
 
+	ui.Phase(phaseScanning)
 	result, err := scanner.Scan(ctx, f.scanOptions(scope, baseRef))
 	if err != nil {
 		return fmt.Errorf("scan workspace: %w", err)
@@ -393,6 +436,7 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		LLM:             resolved.LLM,
 		MaxPayloadChars: int(maxChars),
 	}
+	ui.Phase(phaseSlicing)
 	plan, err := slicer.Slice(ctx, result, slicer.PackOptions{
 		MaxPayloadChars: int(maxChars),
 		EnvelopeChars:   client.RequestEnvelopeChars(meta),
@@ -402,21 +446,20 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	if err != nil {
 		return fmt.Errorf("slice workspace: %w", err)
 	}
+	ui.SetPlan(len(plan.Batches))
 
 	if status.QuotaKnown && status.QuotaRemaining >= 0 && int64(len(plan.Batches)) > status.QuotaRemaining {
 		return fmt.Errorf("insufficient quota: scan requires %d batches, but only %d remain",
 			len(plan.Batches), status.QuotaRemaining)
 	}
 
-	if err := checkBatchGuard(cmd, deps, f.yes, len(plan.Batches)); err != nil {
-		return err
+	ui.Pause()
+	guardErr := checkBatchGuard(cmd, deps, f.yes, len(plan.Batches))
+	ui.Resume()
+	if guardErr != nil {
+		return guardErr
 	}
 
-	var progress chan<- int
-	stopProgress := func() {}
-	if !isQuiet(cmd) {
-		progress, stopProgress = startProgress(cmd.ErrOrStderr(), len(plan.Batches))
-	}
 	logger.Debug("submitting analysis batches",
 		"batches", len(plan.Batches),
 		"concurrency", f.concurrency,
@@ -425,8 +468,8 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	)
 	clk := deps.clockOrDefault()
 	start := clk.Now()
-	results, batchErr := c.RunBatchesWithRetry(ctx, plan.Batches, meta, progress, f.retryFailedBatches)
-	stopProgress()
+	ui.Phase(phaseAnalyzing)
+	results, batchErr := c.RunBatchesWithRetry(ctx, plan.Batches, meta, nil, f.retryFailedBatches)
 	completedBatches := countCompleted(results)
 	if batchErr != nil && completedBatches == 0 {
 		return fmt.Errorf("analyze batches: %w", batchErr)
@@ -447,6 +490,14 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		Duration:  clk.Now().Sub(start),
 	})
 
+	// The progress line is finished before a stdout report is rendered so no
+	// progress text can reach stdout and no partial line survives next to the
+	// report or a final error. When the destination is known (--out or a
+	// redirected stdout file) the final line shows the report path instead of
+	// the generic rendering phase.
+	ui.Phase(phaseReporting)
+	destination, destinationKnown := reportDestination(cmd.OutOrStdout(), f.out)
+
 	activeRedactor, _ := redactorFromContext(ctx)
 	renderer, err := report.NewRenderer(f.format, report.RenderOptions{
 		Color:       f.out == "" && isTerminalWriter(cmd.OutOrStdout()) && !f.noColor && !noColorRequested(deps.getenv),
@@ -460,8 +511,22 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	if err != nil {
 		return fmt.Errorf("select report renderer: %w", err)
 	}
-	if err := renderReport(cmd, f.out, renderer, consolidated); err != nil {
-		return err
+	if f.out == "" && !destinationKnown {
+		ui.Finish()
+		if err := renderReport(cmd, f.out, renderer, consolidated); err != nil {
+			return err
+		}
+	} else {
+		if err := renderReport(cmd, f.out, renderer, consolidated); err != nil {
+			ui.Finish()
+			return err
+		}
+		if ui != nil {
+			ui.ReportCreated(destination)
+			ui.Finish()
+		} else if destinationKnown {
+			fmt.Fprintln(cmd.ErrOrStderr(), reportCreatedText(progressLabelsFor(resolved.Lang), destination))
+		}
 	}
 
 	failOn, err := domain.ParseSeverity(f.failOn)
@@ -484,6 +549,23 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 		return fmt.Errorf("%w: highest severity %s meets --%s %s", ErrFailOnGate, highest, flagFailOn, failOn)
 	}
 	return nil
+}
+
+// newScanProgressFor builds the progress renderer for an online scan. Under
+// --quiet it returns nil, whose methods are no-ops, so nothing is emitted. It
+// prefers the consoleWriter installed by the root command (which coordinates
+// the progress line with log writes) and falls back to a local console over
+// stderr for callers that mount the command without the production pre-run.
+func newScanProgressFor(cmd *cobra.Command, deps scanDeps, lang string) *scanProgress {
+	if isQuiet(cmd) {
+		return nil
+	}
+	stderr := cmd.ErrOrStderr()
+	out := consoleFrom(cmd.Context())
+	if out == nil {
+		out = newConsoleWriter(stderr, isTerminalWriter(stderr))
+	}
+	return newScanProgress(out, deps.clockOrDefault(), lang)
 }
 
 // batchFailuresFromError extracts per-batch failures from a RunBatches error.
@@ -672,22 +754,55 @@ func countFailed(results []domain.BatchResult) int {
 	return n
 }
 
+// reportDestination returns the report destination and whether it is a real
+// path that can be shown to the user. An explicit --out path is always known.
+// When the report goes to stdout, a shell redirection to a regular file (for
+// example "> report.md") is detected from the file descriptor target on Unix
+// systems; terminals, pipes and in-memory writers return unknown so the CLI
+// does not claim a path it cannot know.
+func reportDestination(stdout io.Writer, out string) (string, bool) {
+	if out != "" {
+		return out, true
+	}
+	file, ok := stdout.(*os.File)
+	if !ok {
+		return "", false
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	fd := file.Fd()
+	for _, link := range []string{
+		fmt.Sprintf("/proc/self/fd/%d", fd),
+		fmt.Sprintf("/dev/fd/%d", fd),
+	} {
+		target, err := os.Readlink(link)
+		if err != nil || target == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(target); err == nil {
+			return abs, true
+		}
+		return target, true
+	}
+	return "", false
+}
+
 // renderReport writes the consolidated report to stdout, or to out when it is
-// set. Files are created with owner-only permissions.
+// set. Files are created with owner-only permissions. Callers report the final
+// destination to the user (the progress renderer shows the path for --out or a
+// redirected stdout file).
 func renderReport(cmd *cobra.Command, out string, renderer report.Renderer, consolidated domain.ConsolidatedReport) error {
 	if out == "" {
 		return renderer.Render(cmd.OutOrStdout(), consolidated)
 	}
-	if err := writeReportFileAtomic(out, func(w io.Writer) error {
+	return writeReportFileAtomic(out, func(w io.Writer) error {
 		if err := renderer.Render(w, consolidated); err != nil {
 			return fmt.Errorf("render report: %w", err)
 		}
 		return nil
-	}); err != nil {
-		return err
-	}
-	fmt.Fprintf(cmd.ErrOrStderr(), "Report saved to %s\n", out)
-	return nil
+	})
 }
 
 // writeReportFileAtomic writes a report to out without following symlinks and
@@ -788,13 +903,6 @@ func (f scanFlags) validate() error {
 	}
 	if !slices.Contains(supportedFormats, f.format) {
 		return fmt.Errorf("unsupported --%s %q: want terminal, markdown, json or sarif", flagFormat, f.format)
-	}
-	lang := f.lang
-	if lang == "" {
-		lang = domain.DefaultLanguage
-	}
-	if _, err := domain.NormalizeLanguage(lang); err != nil {
-		return fmt.Errorf("invalid --%s %q: want en or pt-BR (pt is accepted as an alias)", flagLang, f.lang)
 	}
 	if f.dryRun && f.format != formatTerminal {
 		return fmt.Errorf("--%s %s is not available with --%s; use terminal", flagFormat, f.format, flagDryRun)

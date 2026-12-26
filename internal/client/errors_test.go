@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -90,6 +91,12 @@ func TestAnalysisStatusError(t *testing.T) {
 	}
 }
 
+// discardTestLogger returns a logger that discards output, for call sites that
+// do not exercise logging.
+func discardTestLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
 func TestFindingsFromWire(t *testing.T) {
 	items := []analysisFindingWire{{
 		Fingerprint:    "fp-1",
@@ -103,7 +110,7 @@ func TestFindingsFromWire(t *testing.T) {
 		Recommendation: "use parameters",
 		Status:         "OPEN",
 	}}
-	got := findingsFromWire(items)
+	got := findingsFromWire(items, discardTestLogger())
 	if len(got) != 1 {
 		t.Fatalf("len = %d, want 1", len(got))
 	}
@@ -117,26 +124,16 @@ func TestFindingsFromWire(t *testing.T) {
 	}
 }
 
-// captureDefaultLogger routes the default slog logger into a buffer for the
-// duration of the test and restores the previous logger afterwards.
-func captureDefaultLogger(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var buf bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(prev) })
-	return &buf
-}
-
 func TestUnknownSeverityFallsBackToNone(t *testing.T) {
-	logs := captureDefaultLogger(t)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	items := []analysisFindingWire{
 		{Fingerprint: "fp-info", Severity: "INFO", RuleID: "CWE-1", Title: "t1", FilePath: "a.go", StartLine: 1},
 		{Fingerprint: "fp-unknown", Severity: "UNKNOWN", RuleID: "CWE-2", Title: "t2", FilePath: "b.go", StartLine: 2},
 		{Fingerprint: "fp-empty", Severity: "", RuleID: "CWE-3", Title: "t3", FilePath: "c.go", StartLine: 3},
 	}
-	findings := findingsFromWire(items)
+	findings := findingsFromWire(items, logger)
 	if len(findings) != len(items) {
 		t.Fatalf("findings = %d, want %d (items must be preserved)", len(findings), len(items))
 	}
@@ -151,7 +148,7 @@ func TestUnknownSeverityFallsBackToNone(t *testing.T) {
 
 	deps := dependenciesFromWire([]analysisDependencyWire{
 		{PackageName: "left-pad", Severity: "INFO"},
-	})
+	}, logger)
 	if len(deps) != 1 || deps[0].Severity != domain.SeverityNone || deps[0].PackageName != "left-pad" {
 		t.Fatalf("dependencies = %+v, want one preserved item with severity none", deps)
 	}
@@ -163,6 +160,9 @@ func TestUnknownSeverityFallsBackToNone(t *testing.T) {
 	if !strings.Contains(out, unknownSeverityCode) {
 		t.Fatalf("log %q lacks technical code %q", out, unknownSeverityCode)
 	}
+	if !strings.Contains(out, "level=WARN") {
+		t.Fatalf("warn must be emitted at WARN level: %s", out)
+	}
 	for _, secret := range []string{"fp-unknown", "fp-info", "UNKNOWN", "INFO", "left-pad", "b.go"} {
 		if strings.Contains(out, secret) {
 			t.Fatalf("log leaks payload value %q: %s", secret, out)
@@ -170,10 +170,36 @@ func TestUnknownSeverityFallsBackToNone(t *testing.T) {
 	}
 }
 
+// TestUnknownSeverityUsesInjectedLogger proves the warning goes to the injected
+// logger. The conversion never touches the process-global slog default: it only
+// writes through the logger it is given.
+func TestUnknownSeverityUsesInjectedLogger(t *testing.T) {
+	var injected bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&injected, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	_ = findingsFromWire([]analysisFindingWire{{Severity: "UNKNOWN"}}, logger)
+
+	if !strings.Contains(injected.String(), "unknown severity from backend") {
+		t.Fatalf("injected logger did not receive the warning: %q", injected.String())
+	}
+}
+
+// TestUnknownSeverityNilLoggerDiscards proves a nil logger is safe and discards
+// the warning instead of panicking.
+func TestUnknownSeverityNilLoggerDiscards(t *testing.T) {
+	findings := findingsFromWire([]analysisFindingWire{{Severity: "UNKNOWN"}}, nil)
+	if len(findings) != 1 || findings[0].Severity != domain.SeverityNone {
+		t.Fatalf("nil logger must still preserve the finding with none severity: %+v", findings)
+	}
+	deps := dependenciesFromWire([]analysisDependencyWire{{PackageName: "x", Severity: "UNKNOWN"}}, nil)
+	if len(deps) != 1 || deps[0].Severity != domain.SeverityNone {
+		t.Fatalf("nil logger must still preserve the dependency with none severity: %+v", deps)
+	}
+}
+
 func TestDependenciesFromWire(t *testing.T) {
 	t.Run("absent or null yields empty non-nil slice", func(t *testing.T) {
 		for name, in := range map[string][]analysisDependencyWire{"nil": nil, "empty": {}} {
-			got := dependenciesFromWire(in)
+			got := dependenciesFromWire(in, discardTestLogger())
 			if got == nil || len(got) != 0 {
 				t.Fatalf("%s: dependenciesFromWire() = %#v, want empty non-nil slice", name, got)
 			}
@@ -190,7 +216,7 @@ func TestDependenciesFromWire(t *testing.T) {
 			Severity:         "high",
 			Description:      "HTTP/2 rapid reset",
 			Ecosystem:        "go",
-		}})
+		}}, discardTestLogger())
 		want := domain.DependencyVulnerability{
 			Manifest:         "go.mod",
 			PackageName:      "golang.org/x/net",
@@ -212,7 +238,7 @@ func TestDependenciesFromWire(t *testing.T) {
 		if err := json.Unmarshal([]byte(body), &wire); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
-		got := dependenciesFromWire(wire.Dependencies)
+		got := dependenciesFromWire(wire.Dependencies, discardTestLogger())
 		if len(got) != 1 || got[0].Manifest != "package.json" || got[0].PackageName != "lodash" ||
 			got[0].CveID != "CVE-1" || got[0].Severity != domain.SeverityCritical {
 			t.Fatalf("decoded dependencies = %+v", got)

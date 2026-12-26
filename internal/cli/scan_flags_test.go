@@ -44,7 +44,7 @@ func TestScanHelpDocumentsNewFlagsInEnglish(t *testing.T) {
 		"--include-infra",
 		"analyze curated infrastructure files",
 		"--max-rate-wait",
-		"maximum total wait per batch for HTTP 429",
+		"maximum own wait per batch on HTTP 429",
 		"--poll-timeout",
 		"(default 6m0s)",
 	} {

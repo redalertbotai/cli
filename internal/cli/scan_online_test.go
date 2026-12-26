@@ -107,6 +107,14 @@ func newTestServerWithAuth(t *testing.T, items, depsJSON, authBody string) (*htt
 
 // depsFor builds scan dependencies that talk to srv through its HTTP doer,
 // with REDALERT_HOME in a temp directory, the given API key and tty flag.
+//
+// The client factory forwards every option the CLI passes (Logger, Progress,
+// MaxRateWait, Concurrency, PollTimeout, DisableCompression and Clock/Sleeper)
+// so the progress renderer and rate-limit diagnostics behave as in production.
+// Tests that need a fake clock or sleeper (for example the 429 matrix in the
+// next task) can wrap deps.newClient and set opts.Clock/opts.Sleeper before
+// calling client.New; see defaultClientFor. The tty flag drives both the
+// confirmation prompt (stdin) and the progress/stderr console.
 func depsFor(t *testing.T, srv *httptest.Server, apiKey string, tty bool) scanDeps {
 	t.Helper()
 	home := t.TempDir()
@@ -124,15 +132,21 @@ func depsFor(t *testing.T, srv *httptest.Server, apiKey string, tty bool) scanDe
 			}
 		},
 		newClient: func(u *url.URL, key, ua string, opts client.Options) *client.Client {
-			return client.New(u, key, ua, client.Options{
-				HTTPDoer:           srv.Client(),
-				Concurrency:        opts.Concurrency,
-				PollTimeout:        opts.PollTimeout,
-				DisableCompression: opts.DisableCompression,
-			})
+			return defaultClientFor(srv)(u, key, ua, opts)
 		},
 		git:        fakeGit{},
 		isTerminal: func(io.Reader) bool { return tty },
+	}
+}
+
+// defaultClientFor returns a client factory that forwards every option the CLI
+// passes to client.New and points the HTTP doer at srv. It preserves Logger,
+// Progress, MaxRateWait, Concurrency, PollTimeout, DisableCompression, Clock
+// and Sleeper without dropping any field.
+func defaultClientFor(srv *httptest.Server) func(u *url.URL, key, ua string, opts client.Options) *client.Client {
+	return func(u *url.URL, key, ua string, opts client.Options) *client.Client {
+		opts.HTTPDoer = srv.Client()
+		return client.New(u, key, ua, opts)
 	}
 }
 
@@ -143,12 +157,30 @@ func execScanOnline(t *testing.T, deps scanDeps, args ...string) scanRun {
 }
 
 // execScanOnlineStdin runs `redalert scan <args...>` with stdin set to stdin.
-// The root carries the global --quiet and --verbose flags and the same logger
-// wiring as the production root, redacting the API key from diagnostics.
+// The root carries the global --quiet and --verbose flags and the same console
+// and logger wiring as the production root: a consoleWriter over the captured
+// stderr buffer installed in the context (withConsole) and handed to the
+// logger, so progress and log lines coordinate as they do in production. The
+// TTY flag for the console mirrors deps.isTerminal (as set by depsFor), which
+// lets tests simulate a terminal without a real one.
 func execScanOnlineStdin(t *testing.T, deps scanDeps, stdin string, args ...string) scanRun {
+	t.Helper()
+	var out bytes.Buffer
+	run := execScanOnlineToWriter(t, deps, stdin, &out, args...)
+	run.stdout = out.String()
+	return run
+}
+
+// execScanOnlineToWriter is execScanOnlineStdin with an explicit stdout
+// destination, so tests can exercise a real os.File redirection path without
+// touching the process-wide os.Stdout.
+func execScanOnlineToWriter(t *testing.T, deps scanDeps, stdin string, stdout io.Writer, args ...string) scanRun {
 	t.Helper()
 	var verbose, quiet bool
 	redactor := domain.NewRedactor(deps.getenv(config.APIKeyEnvVar))
+	tty := deps.isTerminal != nil && deps.isTerminal(nil)
+
+	var errBuf bytes.Buffer
 
 	root := &cobra.Command{
 		Use:           rootCommandName,
@@ -156,8 +188,11 @@ func execScanOnlineStdin(t *testing.T, deps scanDeps, stdin string, args ...stri
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			logger := newLogger(cmd.ErrOrStderr(), logLevel(verbose, quiet), redactor)
-			cmd.SetContext(withLogger(cmd.Context(), logger))
+			cw := newConsoleWriter(cmd.ErrOrStderr(), isTerminalWriter(cmd.ErrOrStderr()) || tty)
+			logger := newLogger(cw, logLevel(verbose, quiet), redactor)
+			ctx := withLogger(cmd.Context(), logger)
+			ctx = withConsole(ctx, cw)
+			cmd.SetContext(ctx)
 			return nil
 		},
 	}
@@ -165,14 +200,13 @@ func execScanOnlineStdin(t *testing.T, deps scanDeps, stdin string, args ...stri
 	root.PersistentFlags().BoolVar(&quiet, flagQuiet, false, "only log warnings and errors on stderr")
 	root.AddCommand(newScanCommand(deps))
 
-	var out, errBuf bytes.Buffer
-	root.SetOut(&out)
+	root.SetOut(stdout)
 	root.SetErr(&errBuf)
 	root.SetIn(strings.NewReader(stdin))
 	root.SetArgs(append([]string{"scan"}, args...))
 
 	err := root.Execute()
-	return scanRun{stdout: out.String(), stderr: errBuf.String(), err: err}
+	return scanRun{stderr: errBuf.String(), err: err}
 }
 
 // writeOnlineWorkspace creates files under a temp directory and returns its path.
@@ -294,17 +328,28 @@ func TestScanOnlineLangPrecedenceAndPayload(t *testing.T) {
 	}
 }
 
-func TestScanOnlineRejectsUnsupportedLanguageBeforeAPI(t *testing.T) {
+func TestScanOnlineUnsupportedLanguageFallsBackToEnglish(t *testing.T) {
 	root := writeOnlineWorkspace(t, map[string]string{"main.go": "package main\nfunc main(){}\n"})
-	srv, posts := newTestServer(t, "")
+	srv, capturedLang := newLangCaptureServer(t, findingJSON("HIGH", "fp-es"))
 	deps := depsFor(t, srv, onlineAPIKey, false)
 
-	run := execScanOnline(t, deps, "--path", root, "--yes", "--lang", "fr")
-	if run.err == nil || !strings.Contains(run.err.Error(), "invalid --lang") {
-		t.Fatalf("error = %v, want invalid --lang error", run.err)
+	run := execScanOnline(t, deps, "--path", root, "--format", "markdown", "--yes", "--lang", "es", "--fail-on", "critical")
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
 	}
-	if n := posts.Load(); n != 0 {
-		t.Fatalf("server received %d submit requests, want 0", n)
+	for _, want := range []string{
+		"# Red Alert Bot — Security Audit Report",
+		"## Executive Summary",
+	} {
+		if !strings.Contains(run.stdout, want) {
+			t.Errorf("fallback report missing %q:\n%s", want, run.stdout)
+		}
+	}
+	if !strings.Contains(run.stderr, "Analyzing batches") || strings.Contains(run.stderr, "Analisando lotes") {
+		t.Fatalf("progress did not fall back to English:\n%s", run.stderr)
+	}
+	if got := capturedLang(); got != "en" {
+		t.Fatalf("payload lang = %q, want en", got)
 	}
 }
 
@@ -646,15 +691,21 @@ func TestScanOnlineProgressAndQuiet(t *testing.T) {
 	if run.err != nil {
 		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
 	}
-	if !strings.Contains(run.stderr, "Lotes") {
+	if !strings.Contains(run.stderr, "Analyzing batches") {
 		t.Fatalf("stderr missing progress output:\n%s", run.stderr)
+	}
+	if strings.Contains(run.stderr, "Lotes") {
+		t.Fatalf("stderr used the legacy progress label:\n%s", run.stderr)
+	}
+	if strings.Contains(run.stdout, "Analyzing batches") || strings.Contains(run.stdout, "Preparing analysis") {
+		t.Fatalf("progress leaked into stdout:\n%s", run.stdout)
 	}
 
 	run = execScanOnline(t, deps, "--path", root, "--yes", "--fail-on", "critical", "--quiet")
 	if run.err != nil {
 		t.Fatalf("quiet scan failed: %v\nstderr:\n%s", run.err, run.stderr)
 	}
-	if strings.Contains(run.stderr, "Lotes") {
+	if strings.Contains(run.stderr, "Analyzing batches") || strings.Contains(run.stderr, "Lotes") {
 		t.Fatalf("--quiet still printed progress:\n%s", run.stderr)
 	}
 }

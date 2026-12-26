@@ -1,10 +1,13 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -92,6 +95,65 @@ func TestCheckIngressLimits429DoesNotConsumeMaxRetries(t *testing.T) {
 	if n.Load() != 5 {
 		t.Fatalf("GET calls = %d, want 5", n.Load())
 	}
+}
+
+// TestCheckIngressLimitsRateLimitLogLevel proves the ingress rate-limit message
+// is emitted only at DEBUG through the injected logger.
+func TestCheckIngressLimitsRateLimitLogLevel(t *testing.T) {
+	const msg = "rate limited; retrying ingress limits"
+	serve := func(t *testing.T, statuses int) *httptest.Server {
+		var n atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if n.Add(1) <= int32(statuses) {
+				w.Header().Set("Retry-After", "4")
+				w.Header().Set("X-RateLimit-Limit", "10")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_, _ = w.Write([]byte(ingressOKBody))
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("debug emits", func(t *testing.T) {
+		srv := serve(t, 1)
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		clk := newFakeClock()
+		slp := &fakeSleeper{clock: clk}
+		c := newTimedClient(t, srv.URL, srv.Client(), clk, slp, Options{MaxRateWait: time.Minute, Logger: logger})
+		if _, err := c.CheckIngressLimits(context.Background()); err != nil {
+			t.Fatalf("CheckIngressLimits() error = %v", err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "level=DEBUG") || !strings.Contains(out, msg) {
+			t.Fatalf("expected DEBUG ingress log, got %q", out)
+		}
+		for _, field := range []string{"rate_limited=true", "rate_limit_wait_ms=", "rate_limit_limit=10"} {
+			if !strings.Contains(out, field) {
+				t.Fatalf("missing technical field %q in %q", field, out)
+			}
+		}
+		if strings.Contains(out, testAPIKey) || strings.Contains(out, "Authorization") {
+			t.Fatalf("ingress log leaks secret: %q", out)
+		}
+	})
+
+	t.Run("info suppressed", func(t *testing.T) {
+		srv := serve(t, 1)
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		clk := newFakeClock()
+		slp := &fakeSleeper{clock: clk}
+		c := newTimedClient(t, srv.URL, srv.Client(), clk, slp, Options{MaxRateWait: time.Minute, Logger: logger})
+		if _, err := c.CheckIngressLimits(context.Background()); err != nil {
+			t.Fatalf("CheckIngressLimits() error = %v", err)
+		}
+		if strings.Contains(buf.String(), msg) {
+			t.Fatalf("ingress rate-limit log must be suppressed at Info: %q", buf.String())
+		}
+	})
 }
 
 func TestCheckIngressLimitsQuotaIsTerminal(t *testing.T) {

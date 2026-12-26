@@ -346,9 +346,6 @@ func TestRenderReportWritesOutFile(t *testing.T) {
 	if got := stdout.String(); got != "" {
 		t.Fatalf("stdout not clean: %q", got)
 	}
-	if !strings.Contains(stderr.String(), "Report saved to "+outPath) {
-		t.Fatalf("stderr missing confirmation: %q", stderr.String())
-	}
 	info, err := os.Stat(outPath)
 	if err != nil {
 		t.Fatalf("stat out file: %v", err)

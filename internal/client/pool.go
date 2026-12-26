@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sort"
 	"sync"
 
@@ -50,9 +49,29 @@ func (p *WorkerPool) Run(ctx context.Context, batches []domain.AnalysisBatch, me
 //
 // When progress is non-nil, RunBatches sends the running count of completed
 // batches after each success. The caller owns progress and must keep receiving
-// until RunBatches returns; RunBatches never closes it.
+// until RunBatches returns; RunBatches never closes it. Progress events from
+// Options.Progress describe the same run: submitted batches, completed and
+// failed batches, rate-limit waits and ends. Batches without a result after the
+// single round are reported as final failures.
 func (c *Client) RunBatches(ctx context.Context, batches []domain.AnalysisBatch, meta RequestMeta, progress chan<- int) ([]domain.BatchResult, error) {
-	return c.runBatchesRound(ctx, batches, meta, progress, newSubmissionGate(effectiveConcurrency(c.opts.Concurrency), c.opts.Clock, c.opts.Sleeper), &runProgress{})
+	if len(batches) == 0 {
+		return []domain.BatchResult{}, nil
+	}
+	state := newProgressState(len(batches), c.progress())
+	gate := newSubmissionGate(effectiveConcurrency(c.opts.Concurrency), c.opts.Clock, c.opts.Sleeper)
+	outcomes := c.runBatchesRoundOutcomes(ctx, batches, meta, progress, gate, &runProgress{}, state)
+
+	resultsByPos := make(map[int]domain.BatchResult)
+	failuresByPos := make(map[int]retryFailure)
+	for k, o := range outcomes {
+		if o.failed {
+			failuresByPos[k] = retryFailure{failure: o.failure, cause: o.cause}
+			state.failed(batches[k].Index)
+			continue
+		}
+		resultsByPos[k] = o.result
+	}
+	return collectRoundResults(len(batches), resultsByPos, failuresByPos)
 }
 
 // RunBatchesWithRetry runs RunBatches and then up to retryRounds extra rounds
@@ -67,6 +86,9 @@ func (c *Client) RunBatches(ctx context.Context, batches []domain.AnalysisBatch,
 //
 // retryRounds <= 0 runs a single round, which is identical to RunBatches. The
 // returned error is nil or a *domain.BatchRunError with the final failures.
+// Progress events follow the same run: a retryable failure that will be retried
+// is not counted as failed, and only batches without a result after the final
+// round emit ProgressBatchFailed.
 func (c *Client) RunBatchesWithRetry(ctx context.Context, batches []domain.AnalysisBatch, meta RequestMeta, progress chan<- int, retryRounds int) ([]domain.BatchResult, error) {
 	if len(batches) == 0 {
 		return []domain.BatchResult{}, nil
@@ -74,6 +96,7 @@ func (c *Client) RunBatchesWithRetry(ctx context.Context, batches []domain.Analy
 	if retryRounds < 0 {
 		retryRounds = 0
 	}
+	state := newProgressState(len(batches), c.progress())
 	gate := newSubmissionGate(effectiveConcurrency(c.opts.Concurrency), c.opts.Clock, c.opts.Sleeper)
 	counter := &runProgress{}
 
@@ -92,7 +115,10 @@ func (c *Client) RunBatchesWithRetry(ctx context.Context, batches []domain.Analy
 		if len(pending) == 0 {
 			break
 		}
-		roundOutcomes := c.runBatchesRoundOutcomes(ctx, pending, meta, progress, gate, counter)
+		if round > 0 {
+			state.retryRound(round, retryRounds, len(pending))
+		}
+		roundOutcomes := c.runBatchesRoundOutcomes(ctx, pending, meta, progress, gate, counter, state)
 
 		var nextPending []domain.AnalysisBatch
 		var nextPositions []int
@@ -111,6 +137,17 @@ func (c *Client) RunBatchesWithRetry(ctx context.Context, batches []domain.Analy
 		}
 		pending = nextPending
 		positions = nextPositions
+	}
+
+	// Every batch without a result after the final round is a final failure;
+	// count each one exactly once, in BatchIndex order for deterministic output.
+	failedIndexes := make([]int, 0, len(failuresByPos))
+	for pos := range failuresByPos {
+		failedIndexes = append(failedIndexes, failuresByPos[pos].failure.BatchIndex)
+	}
+	sort.Ints(failedIndexes)
+	for _, idx := range failedIndexes {
+		state.failed(idx)
 	}
 
 	return collectRoundResults(len(batches), resultsByPos, failuresByPos)
@@ -168,26 +205,6 @@ func collectRoundResults(total int, resultsByPos map[int]domain.BatchResult, fai
 }
 
 // runBatchesRound submits and polls batches with a shared gate and a shared
-// progress counter, then returns the completed results and a BatchRunError for
-// the failures of this round. It is the single-round core used by RunBatches.
-func (c *Client) runBatchesRound(ctx context.Context, batches []domain.AnalysisBatch, meta RequestMeta, progress chan<- int, gate *submissionGate, counter *runProgress) ([]domain.BatchResult, error) {
-	if len(batches) == 0 {
-		return []domain.BatchResult{}, nil
-	}
-	outcomes := c.runBatchesRoundOutcomes(ctx, batches, meta, progress, gate, counter)
-
-	resultsByPos := make(map[int]domain.BatchResult)
-	failuresByPos := make(map[int]retryFailure)
-	for k, o := range outcomes {
-		if o.failed {
-			failuresByPos[k] = retryFailure{failure: o.failure, cause: o.cause}
-			continue
-		}
-		resultsByPos[k] = o.result
-	}
-	return collectRoundResults(len(batches), resultsByPos, failuresByPos)
-}
-
 // batchOutcome is the outcome of one batch within a round.
 type batchOutcome struct {
 	result  domain.BatchResult
@@ -200,8 +217,10 @@ type batchOutcome struct {
 // batch, in input order. Each batch runs in its own goroutine under
 // errgroup.WithContext with SetLimit(Concurrency); a failure never cancels the
 // other batches. Progress is sent only on success, with the cumulative count
-// held in counter, and the call does not return until every goroutine finished.
-func (c *Client) runBatchesRoundOutcomes(ctx context.Context, batches []domain.AnalysisBatch, meta RequestMeta, progress chan<- int, gate *submissionGate, counter *runProgress) []batchOutcome {
+// held in counter; completion and failure progress events are emitted through
+// state. The call does not return until every goroutine finished, so no progress
+// callback runs after it returns.
+func (c *Client) runBatchesRoundOutcomes(ctx context.Context, batches []domain.AnalysisBatch, meta RequestMeta, progress chan<- int, gate *submissionGate, counter *runProgress, state *progressState) []batchOutcome {
 	outcomes := make([]batchOutcome, len(batches))
 
 	g, gctx := errgroup.WithContext(ctx)
@@ -209,7 +228,7 @@ func (c *Client) runBatchesRoundOutcomes(ctx context.Context, batches []domain.A
 
 	for i, batch := range batches {
 		g.Go(func() error {
-			result, uuid, stage, err := c.runBatch(gctx, gate, batch, meta)
+			result, uuid, stage, err := c.runBatch(gctx, gate, batch, meta, state)
 			if err != nil {
 				outcomes[i] = batchOutcome{
 					failure: batchFailure(batch.Index, uuid, err, stage),
@@ -249,8 +268,8 @@ const (
 // result has BatchIndex set to batch.Index; uuid is the accepted analysis UUID
 // when submission succeeded, so failures can still be linked to the analysis.
 // stage names the step that failed ("prepare", "submit" or "poll") and is empty
-// on success.
-func (c *Client) runBatch(ctx context.Context, gate *submissionGate, batch domain.AnalysisBatch, meta RequestMeta) (domain.BatchResult, string, string, error) {
+// on success. state receives submitted and completed events for this batch.
+func (c *Client) runBatch(ctx context.Context, gate *submissionGate, batch domain.AnalysisBatch, meta RequestMeta, state *progressState) (domain.BatchResult, string, string, error) {
 	// The payload is serialized, size-checked and compressed once here; every
 	// attempt reuses the same buffer.
 	payload, err := c.encodePayload(batch, meta)
@@ -258,7 +277,7 @@ func (c *Client) runBatch(ctx context.Context, gate *submissionGate, batch domai
 		return domain.BatchResult{}, "", stagePrepare, fmt.Errorf("submit: submit analysis batch %d: %w", batch.Index, err)
 	}
 
-	ack, err := c.submitWithGate(ctx, gate, batch.Index, payload)
+	ack, err := c.submitWithGate(ctx, gate, batch.Index, payload, state)
 	if err != nil {
 		return domain.BatchResult{}, "", stageSubmit, fmt.Errorf("submit: %w", err)
 	}
@@ -268,20 +287,32 @@ func (c *Client) runBatch(ctx context.Context, gate *submissionGate, batch domai
 		return domain.BatchResult{}, ack.AnalysisUUID, stagePoll, err
 	}
 	result.BatchIndex = batch.Index
+	state.completed(batch.Index)
 	return result, ack.AnalysisUUID, "", nil
 }
 
 // submitWithGate sends one prepared payload through the shared submission gate.
-// Each attempt acquires a slot (waiting out any shared cooldown), sends the
-// request and releases the slot. HTTP 429 never consumes MaxRetries: it records
-// the cooldown and concurrency limit on the gate and retries within the batch's
-// MaxRateWait budget. Quota exhaustion and an exhausted budget are terminal.
-// Transport and 5xx failures keep the doWithRetry policy per attempt.
-func (c *Client) submitWithGate(ctx context.Context, gate *submissionGate, batchIndex int, p encodedPayload) (domain.SubmissionAck, error) {
+// Each attempt acquires a slot (waiting out any shared pacing window inside the
+// gate), sends the request and releases the slot. HTTP 429 never consumes
+// MaxRetries: a non-quota 429 is charged to this batch's own MaxRateWait budget
+// and switches the gate into single-flight pacing; the actual sleep happens in
+// the next acquire, never here. Quota exhaustion and an exhausted own budget are
+// terminal. Transport and 5xx failures keep the doWithRetry policy per attempt.
+//
+// The budget is created once per call, so every retry round starts with a fresh
+// per-batch budget while the pacing/cooldown stays on the shared gate.
+//
+// Progress events are emitted here: ProgressBatchSubmitted once the POST is
+// accepted, ProgressRateLimitEnd when a paced window releases, and
+// ProgressRateLimitWait when a non-quota 429 schedules a wait for this batch.
+func (c *Client) submitWithGate(ctx context.Context, gate *submissionGate, batchIndex int, p encodedPayload, state *progressState) (domain.SubmissionAck, error) {
 	budget := rateBudget{max: c.opts.MaxRateWait}
 	for {
-		if err := gate.acquire(ctx, &budget); err != nil {
+		if err := gate.acquire(ctx); err != nil {
 			return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: %w", batchIndex, err)
+		}
+		if gate.pacingActive() {
+			state.rateLimitEnd(batchIndex)
 		}
 		var ack domain.SubmissionAck
 		err := c.doWithRetry(ctx, func() error {
@@ -291,6 +322,7 @@ func (c *Client) submitWithGate(ctx context.Context, gate *submissionGate, batch
 		})
 		if err == nil {
 			gate.release()
+			state.submitted(batchIndex)
 			return ack, nil
 		}
 
@@ -304,11 +336,13 @@ func (c *Client) submitWithGate(ctx context.Context, gate *submissionGate, batch
 			gate.release()
 			return domain.SubmissionAck{}, fmt.Errorf("submit analysis batch %d: %w", batchIndex, domain.ErrRateLimited)
 		}
-		// Record the shared cooldown before freeing the slot so a worker that is
-		// already waiting on the gate cannot submit during the cooldown window.
-		gate.onRateLimited(wait, rl.limit)
+		budget.spend(wait)
+		// Enter pacing before freeing the slot so a worker already waiting on the
+		// gate observes the window instead of submitting during the cooldown.
+		gate.onRateLimited(wait)
 		gate.release()
-		slog.Info("rate limited; retrying submission",
+		state.rateLimitWait(batchIndex, wait)
+		c.logger().Debug("rate limited; retrying submission",
 			"batch", batchIndex,
 			"rate_limited", true,
 			"rate_limit_wait_ms", wait.Milliseconds(),

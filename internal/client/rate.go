@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -12,7 +11,8 @@ import (
 // rateLimitError marks an HTTP 429 response. It is never retried by
 // doWithRetry: the submission loop honours wait within the MaxRateWait budget,
 // while quota exhaustion is terminal. wait is the server-suggested delay (zero
-// when absent), limit is the X-RateLimit-Limit value (zero when absent) and
+// when absent), limit is the X-RateLimit-Limit value (zero when absent, kept
+// only for DEBUG diagnostics and never applied as a concurrency limit) and
 // quota is true when the backend reports the tenant quota as exhausted.
 // Headers and response bodies are never stored here or logged.
 type rateLimitError struct {
@@ -38,18 +38,22 @@ func (e *rateLimitError) Unwrap() error {
 // quotaExceededCode is the backend code for an exhausted tenant analysis quota.
 const quotaExceededCode = "PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION"
 
-// submissionGate bounds in-flight submissions for one RunBatches call and holds
-// the cooldown shared by every worker after a rate-limit response. It is safe
-// for concurrent use. Waits use the injected Clock and Sleeper, so tests advance
-// fake time instead of blocking.
+// submissionGate bounds in-flight submissions for one RunBatches call and, once a
+// non-quota 429 is seen, switches into a single-flight pacing mode that allows at
+// most one submission per learned window. It is safe for concurrent use. Waits
+// use the injected Clock and Sleeper, so tests advance fake time instead of
+// blocking, and no wait is ever charged to a batch budget here: the per-batch
+// MaxRateWait budget lives in submitWithGate.
 type submissionGate struct {
-	mu            sync.Mutex
-	limit         int
-	inFlight      int
-	cooldownUntil time.Time
-	changed       chan struct{} // closed and recreated on every state change
-	clock         domain.Clock
-	sleeper       domain.Sleeper
+	mu             sync.Mutex
+	limit          int           // configured concurrency before pacing
+	inFlight       int           // submissions currently holding a slot
+	pacing         bool          // true after the first non-quota 429
+	pacingInterval time.Duration // learned window between paced submissions (min 1s)
+	nextSubmitAt   time.Time     // earliest instant the next paced submission may start
+	changed        chan struct{} // closed and recreated on every state change
+	clock          domain.Clock
+	sleeper        domain.Sleeper
 }
 
 // newSubmissionGate returns a gate with limit slots and the injected time ports.
@@ -66,35 +70,34 @@ func newSubmissionGate(limit int, clock domain.Clock, sleeper domain.Sleeper) *s
 	}
 }
 
-// acquire waits for the shared cooldown to end and for a free slot, then claims
-// one slot. It returns ctx.Err() when the context is done first. The cooldown
-// sleep happens outside the lock.
+// acquire claims a submission slot and returns nil, or returns ctx.Err() when the
+// context is done first. It never touches a rate budget.
 //
-// When budget is non-nil, a shared cooldown that does not fit the batch's
-// remaining MaxRateWait fails immediately with domain.ErrRateLimited, and a
-// granted cooldown wait is charged to that batch once the sleep returns. This
-// keeps --max-rate-wait a true per-batch bound even when the cooldown was set by
-// another worker.
-func (g *submissionGate) acquire(ctx context.Context, budget *rateBudget) error {
+// Before the first 429 it grants a slot while fewer than limit are in flight.
+// In pacing mode it waits (outside the lock, via the Sleeper) until nextSubmitAt,
+// then grants a single slot when no other submission is in flight and reserves
+// the next window, so workers cannot stampede the server. A granted paced slot is
+// single-flight: the next submission waits for both release and the next window.
+func (g *submissionGate) acquire(ctx context.Context) error {
 	for {
 		g.mu.Lock()
 		now := g.clock.Now()
-		if now.Before(g.cooldownUntil) {
-			remaining := g.cooldownUntil.Sub(now)
-			if budget != nil && !budget.afford(remaining) {
+		if g.pacing {
+			if now.Before(g.nextSubmitAt) {
+				wait := g.nextSubmitAt.Sub(now)
 				g.mu.Unlock()
-				return fmt.Errorf("shared rate-limit cooldown of %s exceeds the batch wait budget: %w", remaining, domain.ErrRateLimited)
+				if err := g.sleeper.Sleep(ctx, wait); err != nil {
+					return err
+				}
+				continue
 			}
-			g.mu.Unlock()
-			if err := g.sleeper.Sleep(ctx, remaining); err != nil {
-				return err
+			if g.inFlight == 0 {
+				g.inFlight++
+				g.nextSubmitAt = now.Add(g.pacingInterval)
+				g.mu.Unlock()
+				return nil
 			}
-			if budget != nil {
-				budget.spend(remaining)
-			}
-			continue
-		}
-		if g.inFlight < g.limit {
+		} else if g.inFlight < g.limit {
 			g.inFlight++
 			g.mu.Unlock()
 			return nil
@@ -120,23 +123,40 @@ func (g *submissionGate) release() {
 	g.notifyLocked()
 }
 
-// onRateLimited records a rate-limit response: the shared cooldown extends to
-// now+wait when that is later than the current one, and the concurrency limit
-// shrinks to headerLimit when the header is valid and smaller. Limits never
-// grow back during a run.
-func (g *submissionGate) onRateLimited(wait time.Duration, headerLimit int) {
+// onRateLimited records a non-quota 429 and switches the gate into pacing mode.
+// The wait is raised to 1s when non-positive (the caller already resolved the
+// server hint through rateLimitWait). The first 429 starts pacing with that wait
+// as the interval and nextSubmitAt; later 429s never shorten either the interval
+// or the next submission time. limit is never changed here.
+func (g *submissionGate) onRateLimited(wait time.Duration) {
+	if wait <= 0 {
+		wait = time.Second
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if wait > 0 {
-		until := g.clock.Now().Add(wait)
-		if until.After(g.cooldownUntil) {
-			g.cooldownUntil = until
+	until := g.clock.Now().Add(wait)
+	if !g.pacing {
+		g.pacing = true
+		g.pacingInterval = wait
+		g.nextSubmitAt = until
+	} else {
+		if wait > g.pacingInterval {
+			g.pacingInterval = wait
+		}
+		if until.After(g.nextSubmitAt) {
+			g.nextSubmitAt = until
 		}
 	}
-	if headerLimit > 0 && headerLimit < g.limit {
-		g.limit = headerLimit
-	}
 	g.notifyLocked()
+}
+
+// pacingActive reports whether the gate is currently in single-flight pacing
+// mode. It is a read-only helper for callers that want to emit a progress event
+// once a paced window released; it never changes pacing state.
+func (g *submissionGate) pacingActive() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.pacing
 }
 
 // notifyLocked wakes every waiter by closing the change channel and replacing it.
@@ -146,7 +166,7 @@ func (g *submissionGate) notifyLocked() {
 	g.changed = make(chan struct{})
 }
 
-// rateBudget tracks the cumulative rate-limit wait of one batch against
+// rateBudget tracks the cumulative own rate-limit wait of one batch against
 // Options.MaxRateWait. It is used by a single goroutine and needs no lock.
 type rateBudget struct {
 	max   time.Duration

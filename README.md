@@ -46,8 +46,9 @@ workspace / git diff
   └─► slicer    extract imports and symbols (Tree-sitter), assign roles,
                 detect transversal controls, resolve in-repo imports, pack
                 cohesive batches and inject budget-aware context
-  └─► client    authenticate, submit batches (bounded concurrency, Retry-After
-                aware), retry unaccepted submissions, poll to terminal state
+  └─► client    authenticate, submit batches (bounded concurrency, then
+                single-flight pacing after an HTTP 429, Retry-After aware),
+                retry unaccepted submissions, poll to terminal state
   └─► report    deduplicate by fingerprint, merge code and SCA findings,
                 render the report, apply the --fail-on gate
 ```
@@ -191,11 +192,21 @@ key) and applies these guards:
   The character budget and the API's 2,000,000-byte ceiling are always measured
   on the **uncompressed** JSON, and a batch still consumes one quota unit once
   accepted.
-- **Rate limits.** An HTTP `429` with a rate-limit code is not counted against
-  the retry budget. The CLI waits for `retryAfterSeconds` (or `Retry-After`),
-  shares that cooldown across all batches of the run, and lowers concurrency to
-  the `X-RateLimit-Limit` value when it is smaller. The total wait per batch is
-  bounded by `--max-rate-wait`. A quota `429` fails the batch immediately.
+- **Rate limits are an expected flow.** HTTP `429` responses are part of the
+  normal flow of a plan with more analysis batches than the tenant burst: they
+  are returned before queueing and quota, so they do not consume quota. Once a
+  non-quota `429` is seen, the client switches to a **single-flight pacing**
+  mode that submits at most one batch per learned window — computed from
+  `retryAfterSeconds` (body), then `Retry-After` (seconds or HTTP-date), with a
+  `1s` fallback — so workers do not stampede the server. `X-RateLimit-Limit`
+  does **not** lower the configured concurrency. A quota `429`
+  (`PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION`) is terminal and is never retried.
+- **Own wait budget.** `--max-rate-wait` (default `5m`) limits the wait each
+  batch accumulates from `429` responses **it received itself**; time spent in
+  the pacing queue or in a cooldown opened by another batch is not charged to
+  it. A batch that exhausts its own budget fails with `RATE_LIMITED` and may be
+  retried by `--retry-failed-batches`. A batch that was accepted (returned an
+  `analysisUuid`) is never resubmitted, so quota is not charged twice.
 - **Retries with backoff.** HTTP `503` responses and transport failures are
   retried with exponential backoff, honoring the `Retry-After` header (seconds
   or HTTP-date) up to the configured cap. Other terminal `4xx` responses are
@@ -203,6 +214,62 @@ key) and applies these guards:
 - **Source handling.** Compression happens only in RAM. No `.gz` or other
   temporary file is written to disk, source code is sent only to the Red Alert
   Bot API, and nothing is retained locally after the run.
+
+### Scan progress and logs
+
+During an online scan, `scan` writes a friendly progress line to **stderr**
+(never stdout, which carries the report; `--out` is unaffected). It covers the
+whole run by phase, then the batch analysis:
+
+- **Phases:** `Preparing analysis...`, `Scanning workspace...`,
+  `Planning batches...`, `Analyzing batches ...`, `Rendering report...`.
+- **Analysis counters:** completed/total batches, a percentage, and completed,
+  failed and pending counts. Example (`en`):
+  `Analyzing batches 7/15 (46%) · 7 completed · 0 failed · 8 pending`;
+  with `--lang pt-br`:
+  `Analisando lotes 7/15 (46%) · 7 concluídos · 0 falhas · 8 pendentes`.
+  "Completed" counts batches that finished successfully; failures are counted
+  separately so they never mask progress.
+- **Rate-limit wait:** while the client is waiting for a token, the line shows a
+  friendly countdown instead, for example
+  `Waiting for API rate limit: next submission in ~01:57 · 8 pending`
+  (`Aguardando liberação da API (rate limit): próximo envio em ~01:57 · 8 pendentes`).
+  Technical fields such as batch index, `rate_limit_wait_ms` or error codes are
+  never shown here; they are diagnostics.
+- **Retry rounds:** an extra round is announced, for example
+  `Retrying unaccepted batches (round 1/1): 1 pending`.
+- **TTY vs non-TTY:** on an interactive terminal the line is updated in place
+  (single line, no residue); on a non-TTY stream (CI, redirected file) complete
+  lines are emitted at phase/milestone transitions, without carriage returns or
+  ANSI escapes. The progress ends with a complete line before the report or a
+  final error, so it never overlaps either.
+- **Final report line:** when `--out` is set, the progress ends with
+  `Report created at: <file>` (or `Relatório criado em: <file>` with
+  `--lang pt-BR`), including under `--quiet` as a single confirmation line.
+  When stdout is redirected to a regular file (for example
+  `redalert scan ... > report.md`), the CLI detects that file path on Unix and
+  shows it the same way; for terminals, pipes or an undetectable destination
+  the generic `Rendering report...` line remains.
+- **Language:** `--lang` selects both the report and the progress labels (`en`
+  default, `pt-BR`; `pt` is normalized to `pt-BR`). Any other value falls back
+  to English for the report, the progress and the API `lang` field.
+- **`--quiet`:** disables the progress entirely and suppresses `INFO`/`DEBUG`
+  logs, leaving only warnings and errors on stderr.
+
+Log levels:
+
+- **Default:** only the friendly progress. Internal rate-limit messages such as
+  `rate limited; retrying submission` and fields like `rate_limit_wait_ms` are
+  **not** printed.
+- **`--verbose`:** shows structured `DEBUG` diagnostics on stderr, including the
+  rate-limit and ingress-limit messages, always passed through the same secret
+  redactor. No `Authorization`, API key, `llm-api-key`, headers, payload or
+  source code is ever logged.
+- **`--quiet`:** level `Warn`; the client logs are silenced too. Final errors
+  are still reported (redacted).
+
+No secret, header, payload or source snippet is written to the progress line or
+the logs, in any level.
 
 ### Operational note: `--no-compression`
 
@@ -261,7 +328,8 @@ providers.
 ```
 
 Global flags: `--verbose` (debug logs on stderr) and `--quiet` (warnings and
-errors only). If both are set, `--verbose` takes precedence.
+errors only, and no scan progress). If both are set, Cobra rejects the
+combination as mutually exclusive.
 
 ### Authentication
 
@@ -295,20 +363,20 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--staged` | `false` | Scan only files staged in the git index. Mutually exclusive with `--diff`. |
 | `--fail-on` | `high` | Lowest severity that makes the command fail: `critical`, `high`, `medium`, `low` or `none`. Exit code `2` when findings meet or exceed it. |
 | `--format` | `terminal` | Report format: `terminal`, `markdown`, `json` or `sarif`. With `--dry-run` only `terminal` is rendered. See [Report formats](#report-formats). |
-| `--lang` | `en` | Report language for Markdown and Terminal (`en` or `pt-BR`; `pt` is normalized to `pt-BR`). Also sent to the API as `lang`. Precedence: flag > `REDALERT_LANG` > `lang` in `config.yaml` > `en`. |
-| `--out <file>` | — | Write the report to a file instead of stdout. The file is created with mode `0600` (owner read/write only) and its parent directories are created when missing; a confirmation line `Report saved to <file>` goes to stderr and stdout stays empty. Works for dry-run and online scans. |
+| `--lang` | `en` | Report **and progress** language (`en` or `pt-BR`; `pt` is normalized to `pt-BR`; any other value falls back to `en`). Also sent to the API as `lang`. Precedence: flag > `REDALERT_LANG` > `lang` in `config.yaml` > `en`. |
+| `--out <file>` | — | Write the report to a file instead of stdout. The file is created with mode `0600` (owner read/write only) and its parent directories are created when missing; the final status line `<file>` is shown (`Report created at: <file>` / `Relatório criado em: <file>`) on stderr and stdout stays empty. Works for dry-run and online scans. |
 | `--no-color` | `false` | Disable ANSI colors in terminal reports. The `NO_COLOR` environment variable has the same effect. Colors are also off when stdout is not a terminal and whenever `--out` is set. |
 | `--api-url` | unset | API base URL. HTTPS is required; plain HTTP is accepted only for `localhost` and `127.0.0.1`. |
 | `--max-payload-chars` | `250000` | Legacy explicit cap on serialized characters per analysis batch, counting the request envelope, file and manifest items including JSON escaping. When set explicitly it caps the dynamic budget from `GET /v1/analysis/ingress-limits`. Must be positive. |
 | `--max-batch-chars` | dynamic API limit (`250000` fallback) | Explicit per-batch character budget. Overrides the dynamic `maxDiffChars` / 85% `maxPayloadChars` limit when lower, and is clamped to the API value when the API reports one. Falls back to `REDALERT_MAX_BATCH_CHARS`; must be positive. |
-| `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`. On a `TRIAL` plan the default is reduced to `1` with a warning; an explicit value above `1` is kept but triggers a warning that it may be rate limited (HTTP `429`). |
+| `--concurrency` | `3` | Number of analysis batches submitted in parallel, from `1` to `10`, before any rate limit. On a `TRIAL` plan the default is reduced to `1` with a warning; an explicit value above `1` is kept but triggers a warning that it may be rate limited (HTTP `429`). After the first non-quota `429` the client paces submissions single-flight (one per learned window), independent of this value. |
 | `--no-compression` | `false` | Send analysis batches as plain JSON, without `Content-Encoding: gzip`. Useful for troubleshooting, and for staging smokes until the API accepts gzip (see [Operational note](#operational-note-no-compression)). |
 | `--poll-timeout` | `360s` | Maximum time to wait for each batch analysis per phase: once while it is queued and, separately, once while it is processing (each phase starts its own deadline). The default is a 30-second margin over the server's 330-second job timeout. Must be positive. |
-| `--max-rate-wait` | `5m` | Maximum total time to wait per batch for HTTP `429` rate-limit responses before that batch fails with `RATE_LIMITED`. Honors the `retryAfterSeconds` body field, then `Retry-After`. Quota exhaustion (`PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION`) is terminal and is never retried. Must be positive. |
+| `--max-rate-wait` | `5m` | Maximum **own** wait a batch accumulates from HTTP `429` responses it received itself, before that batch fails with `RATE_LIMITED`. Time spent in the pacing queue or in a cooldown opened by another batch is not charged to it. Honors the `retryAfterSeconds` body field, then `Retry-After` (seconds or HTTP-date), falling back to `1s`. Quota exhaustion (`PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION`) is terminal and is never retried. Must be positive. |
 | `--include-infra` | `false` | Analyze curated infrastructure files: GitHub Actions workflows (`.github/workflows/**/*.yml|yaml`), `Dockerfile*`, `docker-compose*.yml|yaml`, `.goreleaser.yaml|yml`, and `scripts/**/*.sh|ps1`. Without the flag they are not sent and are listed as *not evaluated* in the coverage. The flag still obeys ignore rules, the sensitive-file blocklist, size limits and the batch budget. |
 | `--no-context-config` | `false` | Do not send curated configuration and wiring files (Spring `application*.y*ml`/`application*.properties`, `logback*.xml`, `next.config.*`, Python `settings*.py`/`config*.py`, and similar). Without the flag they are sent as primary files of role `config` and also offered as transversal context to other batches. With the flag they are listed as *not evaluated* and are never read. |
 | `--include-project-docs` | `false` | Send `README.md` and top-level `docs/*.md` as context-only files (`context: true`). They never produce findings and are capped at 32 KiB in total; files beyond the cap are skipped and reported with reason `context_budget_exceeded`. |
-| `--retry-failed-batches` | `1` | Extra submission rounds for batches whose submission failed transiently (`RATE_LIMITED`, `5xx`, transport timeout) before an analysis was accepted. Range `0`..`3`; any other value fails before any network request. `0` disables the retry. |
+| `--retry-failed-batches` | `1` | Extra submission rounds for batches whose submission failed transiently (`RATE_LIMITED`, `5xx`, transport timeout) before an analysis was accepted. Range `0`..`3`; any other value fails before any network request. `0` disables the retry. The shared pacing/cooldown is kept across rounds, and a batch that already returned an `analysisUuid` is never resubmitted. |
 | `--yes`, `-y` | `false` | Submit without the confirmation prompt. Without it, a plan with more than 5 batches requires an interactive terminal and an explicit confirmation; a non-interactive run fails before submitting anything. |
 | `--llm-base-url` | — | BYOK: base URL of your own LLM endpoint. |
 | `--llm-api-key` | — | BYOK: API key for your LLM endpoint. Kept in memory for the invocation; never persisted or logged. |
@@ -551,7 +619,7 @@ then the configuration file, then the built-in default.
 |----------|---------|---------|
 | `REDALERT_API_KEY` | — | API key. Overrides the key stored by `auth login`. Never written to disk by the CLI. |
 | `REDALERT_API_URL` | `https://api.redalertbot.ai` | API base URL. HTTPS only, except `localhost` and `127.0.0.1`. |
-| `REDALERT_LANG` | `en` | Default report language for `scan` (`en` or `pt-BR`; `pt` is accepted as an alias). Overrides `lang` in `config.yaml`; `--lang` overrides it. |
+| `REDALERT_LANG` | `en` | Default report language for `scan` (`en` or `pt-BR`; `pt` is accepted as an alias; other values fall back to `en`). Overrides `lang` in `config.yaml`; `--lang` overrides it. |
 | `REDALERT_MAX_BATCH_CHARS` | dynamic API limit (`250000` fallback) | Explicit per-batch character budget for online scans; same as `--max-batch-chars`. Clamped to the API limit when available. |
 | `REDALERT_HOME` | `~/.redalert` | Alternative configuration directory. Useful for isolating tests and CI runners. |
 | `REDALERT_LLM_BASE_URL` | — | BYOK: base URL of your LLM endpoint. Same as `--llm-base-url`. |
@@ -562,8 +630,8 @@ Global flags, available on every command:
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--verbose` | `false` | Debug logs on stderr. Secrets and source snippets stay redacted. |
-| `--quiet` | `false` | Only warnings and errors on stderr. If both are set, `--verbose` wins. |
+| `--verbose` | `false` | Debug logs on stderr, including the client's rate-limit and ingress-limit diagnostics (redacted). Secrets and source snippets stay redacted. |
+| `--quiet` | `false` | Only warnings and errors on stderr, and no scan progress. Mutually exclusive with `--verbose`. |
 
 ## Bring your own LLM (BYOK)
 

@@ -82,7 +82,9 @@ func printOnlineAuthStatus(cmd *cobra.Command, deps authDeps, resolved config.Re
 		return fmt.Errorf("parse API URL: %w", err)
 	}
 
-	c := deps.newClient(endpoint, resolved.APIKey, "red-alert-bot-cli/"+Version, client.Options{})
+	c := deps.newClient(endpoint, resolved.APIKey, "red-alert-bot-cli/"+Version, client.Options{
+		Logger: LoggerFrom(cmd.Context()),
+	})
 
 	parent := cmd.Context()
 	if parent == nil {
