@@ -236,7 +236,7 @@ func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFai
 	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.coverageInScope+":", inScope)
 	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.coverageAnalyzed+":", analyzed)
 	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.coverageContextFiles+":", c.ContextFiles)
-	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalManifests, c.ManifestsScanned)
+	fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalManifests, analysisManifestCount(c, ac))
 	fmt.Fprintf(b, "  %-*s%s\n", text.terminalCoverageWidth, text.terminalBatches, batchCoverageSummary(c, errs, text))
 
 	if len(c.Skipped) == 0 {
@@ -324,29 +324,20 @@ func writeTerminalContextOmitted(b *strings.Builder, omitted []domain.ContextOmi
 	}
 }
 
-// writeTerminalAnalysisCoverage renders knowledge, SCA and diagnostics counters.
-// Only counts and states are written, never content.
+// writeTerminalAnalysisCoverage renders the SCA status, manifest/dependency
+// counters and diagnostics. Engine knowledge telemetry is intentionally omitted
+// from the report and kept only in --verbose diagnostics. Only counts and states
+// are written, never content.
 func writeTerminalAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCoverage, text *reportCatalog) {
 	w := text.terminalCoverageWidth
-	k := ac.Knowledge
-	fmt.Fprintf(b, "  %s\n", text.coverageKnowledgeTitle)
-	fmt.Fprintf(b, "    %-*s%t\n", w, text.coverageKnowledgeEnabled+":", k.Enabled)
-	fmt.Fprintf(b, "    %-*s%t\n", w, text.coverageKnowledgeDegraded+":", k.Degraded)
-	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageKnowledgeQueries+":", k.Queries)
-	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageKnowledgeChunks+":", k.Chunks)
-	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageKnowledgeSurface+":", terminalList(k.SurfaceCategories, text))
-	fmt.Fprintf(b, "    %s: %d / %d / %s\n", text.coverageKnowledgeChecklists,
-		k.Checklists.Contexts, k.Checklists.StackItems, terminalList(k.Checklists.StackIDs, text))
-
 	s := ac.Sca
 	fmt.Fprintf(b, "  %s\n", text.coverageScaTitle)
-	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaStatus+":", terminalSafe(s.Status))
-	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaAdvisoryDB+":", terminalSafe(advisoryTimestamp(s.AdvisoryDBIngestedAt, text)))
+	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaStatus+":", scaStatusLabel(s.Status, text))
 	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageScaManifests+":", s.Manifests)
-	fmt.Fprintf(b, "    %-*s%d / %d\n", w, text.coverageScaExtracted+":", s.DependenciesExtracted, s.DependenciesQueried)
-	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaCovered+":", terminalList(s.CoveredEcosystems, text))
-	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaObserved+":", terminalList(s.ObservedEcosystems, text))
-	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaUncovered+":", terminalList(s.UncoveredEcosystems, text))
+	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageScaDependencies+":", s.DependenciesQueried)
+	if list := sortedUniqueNonEmpty(s.UncoveredEcosystems); len(list) > 0 {
+		fmt.Fprintf(b, "    %s\n", fmt.Sprintf(text.coverageScaUncoveredNoteFmt, joinSanitized(list, terminalSafe)))
+	}
 
 	d := ac.Diagnostics
 	if d.CandidatesDropped > 0 || d.LineRangesAdjusted > 0 {
@@ -358,19 +349,6 @@ func writeTerminalAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCovera
 			fmt.Fprintf(b, "    %s\n", fmt.Sprintf(text.coverageRangeWarnFmt, d.LineRangesAdjusted))
 		}
 	}
-}
-
-// terminalList joins sorted, terminal-safe values with ", " or the none label.
-func terminalList(in []string, text *reportCatalog) string {
-	list := sortedUniqueNonEmpty(in)
-	if len(list) == 0 {
-		return text.coverageNone
-	}
-	safe := make([]string, 0, len(list))
-	for _, v := range list {
-		safe = append(safe, terminalSafe(v))
-	}
-	return strings.Join(safe, ", ")
 }
 
 // batchCoverageSummary renders completed/failed counts and, when failures are
