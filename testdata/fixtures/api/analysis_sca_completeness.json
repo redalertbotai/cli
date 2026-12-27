@@ -1,0 +1,55 @@
+{
+  "analysisUuid": "00000000-0000-4000-8000-000000000004",
+  "status": "COMPLETED",
+  "errorCode": null,
+  "resultAvailable": true,
+  "durationMs": 780,
+  "items": [],
+  "dependencies": [],
+  "analysisCoverage": {
+    "knowledge": {
+      "enabled": true,
+      "degraded": false,
+      "queries": 1,
+      "chunks": 3,
+      "surfaceCategories": [],
+      "checklists": {
+        "contexts": 1,
+        "stackItems": 1,
+        "stackIds": ["maven", "npm"]
+      }
+    },
+    "sca": {
+      "status": "degraded",
+      "manifests": 2,
+      "dependenciesExtracted": 21,
+      "dependenciesQueried": 11,
+      "dependenciesUnresolved": 10,
+      "manifestCoverage": [
+        {
+          "path": "pom.xml",
+          "ecosystem": "maven",
+          "dependenciesExtracted": 13,
+          "dependenciesQueried": 5,
+          "dependenciesUnresolved": 8
+        },
+        {
+          "path": "web/package.json",
+          "ecosystem": "npm",
+          "dependenciesExtracted": 8,
+          "dependenciesQueried": 6,
+          "dependenciesUnresolved": 2
+        }
+      ],
+      "advisoryDbIngestedAt": "2026-12-01T00:00:00Z",
+      "coveredEcosystems": ["maven", "npm"],
+      "observedEcosystems": ["maven", "npm"],
+      "uncoveredEcosystems": []
+    },
+    "diagnostics": {
+      "candidatesParsed": 2,
+      "candidatesDropped": 0,
+      "lineRangesAdjusted": 0
+    }
+  }
+}

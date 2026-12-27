@@ -1,6 +1,7 @@
 package report
 
 import (
+	"sort"
 	"time"
 
 	"github.com/redalertbotai/cli/internal/domain"
@@ -75,16 +76,21 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 		})
 	}
 
+	wt := normalizedWorktreeMeta(r.Metadata)
+	uninspected, _, _ := uninspectedSkipped(r.Coverage.Skipped)
+
 	return jsonReport{
 		SchemaVersion:    jsonSchemaVersion,
 		AnalysisCoverage: buildJSONAnalysisCoverage(r.AnalysisCoverage),
 		GeneratedAt:      opts.GeneratedAt.UTC().Format(time.RFC3339),
 		Metadata: jsonMetadata{
-			Scope:      r.Metadata.Scope,
-			Branch:     r.Metadata.Branch,
-			CommitSHA:  r.Metadata.CommitSHA,
-			Stacks:     stacks,
-			DurationMs: r.Metadata.Duration.Milliseconds(),
+			Scope:         r.Metadata.Scope,
+			Branch:        r.Metadata.Branch,
+			CommitSHA:     r.Metadata.CommitSHA,
+			Stacks:        stacks,
+			Worktree:      string(wt.State),
+			WorktreeFiles: nonNilStrings(wt.Files),
+			DurationMs:    r.Metadata.Duration.Milliseconds(),
 		},
 		Summary: jsonSummary{
 			Critical:        r.Summary.Critical,
@@ -97,19 +103,20 @@ func buildJSONReport(r domain.ConsolidatedReport, opts RenderOptions) jsonReport
 		Dependencies: deps,
 		Findings:     findings,
 		Coverage: jsonCoverage{
-			FilesScanned:     analyzed,
-			FilesInScope:     inScope,
-			FilesAnalyzed:    analyzed,
-			ManifestsScanned: r.Coverage.ManifestsScanned,
-			BatchesTotal:     r.Coverage.TotalBatches,
-			BatchesCompleted: r.Coverage.CompletedBatches,
-			BatchesFailed:    r.Coverage.FailedBatches,
-			BatchesExecuted:  r.Coverage.CompletedBatches,
-			FailedBatchFiles: nonNilStrings(r.Coverage.FailedBatchFiles),
-			ContextFiles:     r.Coverage.ContextFiles,
-			Skipped:          skipped,
-			NotEvaluated:     notEvaluated,
-			ContextOmitted:   contextOmitted,
+			FilesScanned:        analyzed,
+			FilesInScope:        inScope,
+			FilesAnalyzed:       analyzed,
+			ManifestsScanned:    r.Coverage.ManifestsScanned,
+			BatchesTotal:        r.Coverage.TotalBatches,
+			BatchesCompleted:    r.Coverage.CompletedBatches,
+			BatchesFailed:       r.Coverage.FailedBatches,
+			BatchesExecuted:     r.Coverage.CompletedBatches,
+			FailedBatchFiles:    nonNilStrings(r.Coverage.FailedBatchFiles),
+			ContextFiles:        r.Coverage.ContextFiles,
+			Skipped:             skipped,
+			NotEvaluated:        notEvaluated,
+			ContextOmitted:      contextOmitted,
+			IgnoredNotInspected: uninspected > 0,
 		},
 		Errors: errs,
 	}
@@ -136,14 +143,16 @@ func buildJSONAnalysisCoverage(c *domain.AnalysisCoverage) *jsonAnalysisCoverage
 			},
 		},
 		Sca: jsonScaCoverage{
-			Status:                c.Sca.Status,
-			Manifests:             c.Sca.Manifests,
-			DependenciesExtracted: c.Sca.DependenciesExtracted,
-			DependenciesQueried:   c.Sca.DependenciesQueried,
-			AdvisoryDBIngestedAt:  c.Sca.AdvisoryDBIngestedAt,
-			CoveredEcosystems:     nonNilStrings(c.Sca.CoveredEcosystems),
-			ObservedEcosystems:    nonNilStrings(c.Sca.ObservedEcosystems),
-			UncoveredEcosystems:   nonNilStrings(c.Sca.UncoveredEcosystems),
+			Status:                 domain.EffectiveScaStatus(c.Sca),
+			Manifests:              c.Sca.Manifests,
+			DependenciesExtracted:  c.Sca.DependenciesExtracted,
+			DependenciesQueried:    c.Sca.DependenciesQueried,
+			DependenciesUnresolved: c.Sca.DependenciesUnresolved,
+			ManifestCoverage:       jsonManifestCoverageList(c.Sca.ManifestCoverage),
+			AdvisoryDBIngestedAt:   c.Sca.AdvisoryDBIngestedAt,
+			CoveredEcosystems:      nonNilStrings(c.Sca.CoveredEcosystems),
+			ObservedEcosystems:     nonNilStrings(c.Sca.ObservedEcosystems),
+			UncoveredEcosystems:    nonNilStrings(c.Sca.UncoveredEcosystems),
 		},
 		Diagnostics: jsonDiagnostics{
 			CandidatesParsed:   c.Diagnostics.CandidatesParsed,
@@ -151,6 +160,30 @@ func buildJSONAnalysisCoverage(c *domain.AnalysisCoverage) *jsonAnalysisCoverage
 			LineRangesAdjusted: c.Diagnostics.LineRangesAdjusted,
 		},
 	}
+}
+
+// jsonManifestCoverageList returns the per-manifest breakdown sorted by
+// (path, ecosystem) as a non-nil slice, so the JSON contract never emits null.
+func jsonManifestCoverageList(in []domain.ManifestCoverage) []jsonManifestCoverage {
+	entries := make([]domain.ManifestCoverage, len(in))
+	copy(entries, in)
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].Path != entries[j].Path {
+			return entries[i].Path < entries[j].Path
+		}
+		return entries[i].Ecosystem < entries[j].Ecosystem
+	})
+	out := make([]jsonManifestCoverage, 0, len(entries))
+	for _, m := range entries {
+		out = append(out, jsonManifestCoverage{
+			Path:                   m.Path,
+			Ecosystem:              m.Ecosystem,
+			DependenciesExtracted:  m.DependenciesExtracted,
+			DependenciesQueried:    m.DependenciesQueried,
+			DependenciesUnresolved: m.DependenciesUnresolved,
+		})
+	}
+	return out
 }
 
 // nonNilStrings returns in unchanged, or an empty non-nil slice when in is nil.

@@ -32,12 +32,16 @@ type GitOpts struct {
 // GitClient lists files changed according to git. Returned paths are relative
 // to the repository root and use forward slashes.
 //
-// CurrentBranch and HeadSHA are best-effort metadata: they return an empty
-// string when root is not a git repository or git fails, and never report an error.
+// CurrentBranch, HeadSHA and WorktreeStatus are best-effort metadata: they
+// report unknown values when root is not a git repository or git fails, and
+// never report an error.
 type GitClient interface {
 	ChangedFiles(ctx context.Context, root string, opts GitOpts) ([]string, error)
 	CurrentBranch(ctx context.Context, root string) string
 	HeadSHA(ctx context.Context, root string) string
+	// WorktreeStatus reports the working tree state relative to root. It is
+	// best-effort and always returns a value, never an error.
+	WorktreeStatus(ctx context.Context, root string) WorktreeStatus
 }
 
 // Clock provides the current time, so tests can control time.

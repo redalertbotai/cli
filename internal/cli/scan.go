@@ -224,9 +224,9 @@ errors on stderr and suppresses the progress. Secrets, source code, headers and
 payloads are never logged or shown in progress.
 
 Plans with more than 5 batches ask for confirmation on an interactive terminal;
-use --yes to skip the prompt. Curated infrastructure files (CI workflows, Dockerfiles, compose files,
-goreleaser config and scripts/*.sh|ps1) are not sent by default; they are
-listed as not evaluated in the coverage. Use --include-infra to analyze them.
+use --yes to skip the prompt. Curated infrastructure files (CI workflows, Dockerfile/Dockerfile.*/*.Dockerfile,
+dockerfiles/**, compose and goreleaser config, scripts/** and root .sh/.ps1) are not sent by default;
+they are listed as not evaluated in the coverage. Use --include-infra to analyze them.
 
 The command exits with code 2 when findings meet
 or exceed --fail-on.
@@ -276,7 +276,7 @@ The API key is kept in memory for the invocation and is never persisted.`,
 	flags.IntVar(&f.concurrency, flagConcurrency, defaultConcurrency, "analysis batches submitted in parallel (1 to 10) before any rate limit; after a non-quota HTTP 429 submissions are paced single-flight")
 	flags.DurationVar(&f.pollTimeout, flagPollTimeout, defaultPollTimeout, "maximum wait per polling phase (queue and processing) for each batch analysis")
 	flags.DurationVar(&f.maxRateWait, flagMaxRateWait, defaultMaxRateWait, "maximum own wait per batch on HTTP 429 rate-limit responses; queueing/pacing waits caused by other batches do not count toward this limit; must be positive")
-	flags.BoolVar(&f.includeInfra, flagIncludeInfra, false, "analyze curated infrastructure files (CI workflows, Dockerfiles, compose, goreleaser, scripts); without it they are listed as not evaluated")
+	flags.BoolVar(&f.includeInfra, flagIncludeInfra, false, "analyze curated infrastructure files (CI workflows, Dockerfile/Dockerfile.*/*.Dockerfile, dockerfiles/**, compose, goreleaser, scripts/** and root .sh/.ps1); without it they are listed as not evaluated")
 	flags.BoolVarP(&f.yes, flagYes, "y", false, "submit without the confirmation prompt when the plan has more than 5 batches")
 	flags.BoolVar(&f.noCompression, flagNoCompression, false, "send analysis batches as plain JSON without gzip Content-Encoding (troubleshooting and staging smokes)")
 	flags.BoolVar(&f.noContextConfig, flagNoContextConfig, false, "do not send curated configuration and wiring files (application, logging, framework configs); they are listed as not evaluated")
@@ -483,12 +483,19 @@ func runSubmitScan(cmd *cobra.Command, deps scanDeps, f scanFlags, resolved conf
 	raw := aggregateBatchResults(results)
 	raw.Errors = failures
 	raw.Coverage = buildCoverage(result, plan, results, failures)
+	// The working tree state is local report metadata only: it is read once from
+	// the same context/root as Branch/CommitSHA, never enters the request meta or
+	// payload, and is never logged. The adapter is best-effort and returns
+	// unknown when git is unavailable, so the scan itself never aborts here.
+	worktree := domain.NormalizeWorktreeStatus(deps.git.WorktreeStatus(ctx, f.path))
 	consolidated := domain.Consolidate(raw, domain.ReportMetadata{
-		Scope:     scope.String(),
-		Branch:    meta.Branch,
-		CommitSHA: meta.CommitSHA,
-		Stacks:    meta.DetectedStacks,
-		Duration:  clk.Now().Sub(start),
+		Scope:         scope.String(),
+		Branch:        meta.Branch,
+		CommitSHA:     meta.CommitSHA,
+		Stacks:        meta.DetectedStacks,
+		Duration:      clk.Now().Sub(start),
+		Worktree:      worktree.State,
+		WorktreeFiles: worktree.Files,
 	})
 	logAnalysisCoverage(logger, consolidated.AnalysisCoverage)
 
@@ -606,6 +613,8 @@ func logAnalysisCoverage(logger *slog.Logger, ac *domain.AnalysisCoverage) {
 		"manifests", s.Manifests,
 		"dependencies_extracted", s.DependenciesExtracted,
 		"dependencies_queried", s.DependenciesQueried,
+		"dependencies_unresolved", s.DependenciesUnresolved,
+		"manifest_coverage", len(s.ManifestCoverage),
 		"advisory_db_ingested_at", s.AdvisoryDBIngestedAt,
 		"covered_ecosystems", s.CoveredEcosystems,
 		"observed_ecosystems", s.ObservedEcosystems,

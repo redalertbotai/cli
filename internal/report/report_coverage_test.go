@@ -253,7 +253,7 @@ func TestAnalysisCoverageRenderedInJSON(t *testing.T) {
 	if !doc.AnalysisCoverage.Knowledge.Enabled {
 		t.Fatal("knowledge.enabled lost")
 	}
-	if doc.AnalysisCoverage.Sca.Status != domain.ScaStatusOK ||
+	if doc.AnalysisCoverage.Sca.Status != domain.ScaStatusDegraded ||
 		doc.AnalysisCoverage.Sca.AdvisoryDBIngestedAt != "2026-12-01T00:00:00Z" {
 		t.Fatalf("sca block mismatch: %+v", doc.AnalysisCoverage.Sca)
 	}
@@ -340,7 +340,7 @@ func TestCoverageRenderingPortugueseLabels(t *testing.T) {
 	md := renderMarkdown(t, opts, coverageReport(ac, nil))
 	for _, want := range []string{
 		"### Análise de composição de software (SCA)",
-		"- **Status do SCA:** Concluído",
+		"- **Status do SCA:** Parcial",
 		"- **Manifestos SCA:** 1",
 		"- **Dependências verificadas:** 0",
 		"Os seguintes ecossistemas detectados no repositório ainda não possuem varredura automática de advisories: go.",

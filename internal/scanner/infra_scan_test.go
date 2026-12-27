@@ -52,27 +52,54 @@ func TestInfraLanguageCuratedList(t *testing.T) {
 		lang string
 		ok   bool
 	}{
+		// CI workflows and compose/goreleaser YAML.
 		".github/workflows/ci.yml":          {"yaml", true},
 		".github/workflows/release.yaml":    {"yaml", true},
 		".github/workflows/notes.txt":       {"", false},
-		"Dockerfile":                        {"dockerfile", true},
-		"Dockerfile.dev":                    {"dockerfile", true},
-		"sub/Dockerfile":                    {"dockerfile", true},
-		"deploy/images/Dockerfile.api":      {"dockerfile", true},
 		"docker-compose.yml":                {"yaml", true},
 		"docker-compose.prod.yaml":          {"yaml", true},
 		"infra/docker-compose.override.yml": {"yaml", true},
 		"docker-compose.json":               {"", false},
 		".goreleaser.yml":                   {"yaml", true},
 		".goreleaser.yaml":                  {"yaml", true},
-		"scripts/install.sh":                {"shell", true},
-		"scripts/install.ps1":               {"powershell", true},
-		"scripts/e2e/run-e2e.sh":            {"shell", true},
-		"README.md":                         {"", false},
-		"LICENSE":                           {"", false},
-		"internal/testutil/fixture.go":      {"", false},
-		"dockerfile":                        {"", false},
-		"Dockerfile.":                       {"dockerfile", true},
+		// Dockerfile names at any depth: Dockerfile, Dockerfile.* and *.Dockerfile.
+		"Dockerfile":                   {"dockerfile", true},
+		"Dockerfile.dev":               {"dockerfile", true},
+		"sub/Dockerfile":               {"dockerfile", true},
+		"deploy/images/Dockerfile.api": {"dockerfile", true},
+		"dockerfiles/app.Dockerfile":   {"dockerfile", true},
+		"deploy/app.Dockerfile":        {"dockerfile", true},
+		"app.Dockerfile":               {"dockerfile", true},
+		"deploy/my.app.Dockerfile":     {"dockerfile", true},
+		// Any file under dockerfiles/ is curated; scripts/yaml keep their language,
+		// Dockerfile names are dockerfile, anything else (docs included) falls back
+		// to dockerfile so nothing in the directory stays invisible.
+		"dockerfiles/run.sh":          {"shell", true},
+		"dockerfiles/setup.ps1":       {"powershell", true},
+		"dockerfiles/base.yml":        {"yaml", true},
+		"dockerfiles/base.yaml":       {"yaml", true},
+		"dockerfiles/README.md":       {"dockerfile", true},
+		"dockerfiles/notes.txt":       {"dockerfile", true},
+		"dockerfiles/base/Dockerfile": {"dockerfile", true},
+		// Scripts under scripts/** and directly at the scan root.
+		"scripts/install.sh":     {"shell", true},
+		"scripts/install.ps1":    {"powershell", true},
+		"scripts/e2e/run-e2e.sh": {"shell", true},
+		"backup.sh":              {"shell", true},
+		"predictor.sh":           {"shell", true},
+		"trainer.sh":             {"shell", true},
+		"deploy.ps1":             {"powershell", true},
+		// Negatives: generic names, lookalikes and nested non-root scripts.
+		"README.md":                    {"", false},
+		"LICENSE":                      {"", false},
+		"internal/testutil/fixture.go": {"", false},
+		"dockerfile":                   {"", false},
+		"Dockerfile.md":                {"", false},
+		"Dockerfile.":                  {"", false},
+		"lib/tools.sh":                 {"", false},
+		"tools/deploy.ps1":             {"", false},
+		"docs/Dockerfile.md":           {"", false},
+		"app.Dockerfile.bak":           {"", false},
 	}
 	for rel, want := range cases {
 		lang, ok := InfraLanguage(rel)
@@ -123,8 +150,13 @@ func TestWalkRecordsInfraAsNotEvaluatedWithoutReading(t *testing.T) {
 			t.Errorf("curated infra file %s was read %d time(s); want 0", path, n)
 		}
 	}
-	if _, ok := skipMap(got.Skipped)["README.md"]; ok {
-		t.Error("README.md must not be skipped or evaluated as infrastructure")
+	// The root README is not infra; without --include-project-docs it is recorded
+	// as not_source (path only), and it must not be read.
+	if r := skipMap(got.Skipped)["README.md"]; r != domain.SkipReasonNotSource {
+		t.Errorf("README.md skip reason = %q, want %q", r, domain.SkipReasonNotSource)
+	}
+	if n := fsys.reads["README.md"]; n != 0 {
+		t.Errorf("README.md was read %d time(s) with docs disabled; want 0", n)
 	}
 }
 
@@ -259,4 +291,132 @@ func sourcePaths(files []domain.SourceFile) []string {
 		paths = append(paths, f.Path)
 	}
 	return paths
+}
+
+// TestWalkRecordsNotSource proves that no regular, non-empty text file escapes
+// the four lists: unclassified text (README, LICENSE, .md, .txt), docs with the
+// flag disabled and nested docs are all recorded as not_source (path only),
+// while ignored, sensitive and infra files with their options off are never read.
+// Unclassified text does go through the existing binary sniff, but only its path
+// and reason are kept in the result, never its content.
+func TestWalkRecordsNotSource(t *testing.T) {
+	const marker = "SECRET_BODY_MARKER"
+	fsys := &readTrackingFS{FS: fstest.MapFS{
+		"main.go":          {Data: []byte("package main\n")},
+		"go.mod":           {Data: []byte("module x\n")},
+		"README.md":        {Data: []byte("# " + marker + "\n")},
+		"LICENSE":          {Data: []byte(marker + "\n")},
+		"HELP.md":          {Data: []byte(marker + "\n")},
+		"mvnw.cmd":         {Data: []byte("@echo off\n")},
+		"notes/random.txt": {Data: []byte(marker + "\n")},
+		"docs/runbook.md":  {Data: []byte(marker + "\n")},
+		"docs/sub/deep.md": {Data: []byte(marker + "\n")},
+		"Dockerfile":       {Data: []byte("FROM scratch\n")},
+		".env":             {Data: []byte("SECRET=1\n")},
+		"certs/server.pem": {Data: []byte("pem\n")},
+		".redalertignore":  {Data: []byte("ignored.py\n")},
+		"ignored.py":       {Data: []byte("print(1)\n")},
+		"deploy.sh":        {Data: []byte("#!/bin/sh\n")},
+	}, reads: map[string]int{}}
+
+	got, err := Walk(context.Background(), fsys, 0)
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+
+	skipped := skipMap(got.Skipped)
+	wantNotSource := []string{
+		".redalertignore",
+		"HELP.md",
+		"LICENSE",
+		"README.md",
+		"docs/runbook.md",
+		"docs/sub/deep.md",
+		"mvnw.cmd",
+		"notes/random.txt",
+	}
+	var gotNotSource []string
+	for _, s := range got.Skipped {
+		if s.Reason == domain.SkipReasonNotSource {
+			gotNotSource = append(gotNotSource, s.Path)
+		}
+	}
+	if !reflect.DeepEqual(gotNotSource, wantNotSource) {
+		t.Fatalf("not_source paths = %v, want %v (sorted, complete)", gotNotSource, wantNotSource)
+	}
+	if !sortStringsSorted(gotNotSource) {
+		t.Errorf("not_source paths are not sorted: %v", gotNotSource)
+	}
+
+	// Project docs with the flag off are not_source and are never read; the nested
+	// docs/sub/deep.md is not a project doc, so it goes through the fallback (read
+	// only for the binary sniff) and is still recorded as not_source.
+	for _, path := range []string{"README.md", "docs/runbook.md"} {
+		if n := fsys.reads[path]; n != 0 {
+			t.Errorf("doc %s was read %d time(s) with docs disabled; want 0", path, n)
+		}
+	}
+	if fsys.reads["docs/sub/deep.md"] > 1 {
+		t.Errorf("docs/sub/deep.md read %d times; want at most 1 (binary sniff)", fsys.reads["docs/sub/deep.md"])
+	}
+
+	// Reasons other than not_source are preserved at their exact paths.
+	for path, want := range map[string]string{
+		".env":             domain.SkipReasonSensitive,
+		"certs/server.pem": domain.SkipReasonSensitive,
+		"ignored.py":       domain.SkipReasonIgnored,
+	} {
+		if skipped[path] != want {
+			t.Errorf("%s reason = %q, want %q", path, skipped[path], want)
+		}
+	}
+
+	// Infrastructure is not evaluated and is never read with IncludeInfra off.
+	if !reflect.DeepEqual(skipMapDocs(got.NotEvaluated), []string{"Dockerfile", "deploy.sh"}) {
+		t.Errorf("NotEvaluated = %+v, want [Dockerfile deploy.sh]", got.NotEvaluated)
+	}
+	for _, path := range []string{"Dockerfile", "deploy.sh", ".env", "certs/server.pem", "ignored.py"} {
+		if n := fsys.reads[path]; n != 0 {
+			t.Errorf("%s was read %d time(s); want 0", path, n)
+		}
+	}
+
+	// Files hold only real source; no text landed in Files.
+	if files := sourcePaths(got.Files); !reflect.DeepEqual(files, []string{"main.go"}) {
+		t.Errorf("Files = %v, want only main.go", files)
+	}
+	// The not_source listing keeps only {path, reason}; no content marker leaks.
+	if strings.Contains(skippedContent(got), marker) {
+		t.Fatalf("not_source listing leaked file content")
+	}
+}
+
+// sortStringsSorted reports whether paths are in non-decreasing order.
+func sortStringsSorted(paths []string) bool {
+	for i := 1; i < len(paths); i++ {
+		if paths[i-1] > paths[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// skipMapDocs returns the paths of a SkippedFile slice in order.
+func skipMapDocs(entries []domain.SkippedFile) []string {
+	paths := make([]string, 0, len(entries))
+	for _, e := range entries {
+		paths = append(paths, e.Path)
+	}
+	return paths
+}
+
+// skippedContent concatenates every path/reason string of the skipped files so a
+// test can assert no file content marker is present.
+func skippedContent(result domain.ScanResult) string {
+	var b strings.Builder
+	for _, s := range result.Skipped {
+		b.WriteString(s.Path)
+		b.WriteString(s.Reason)
+	}
+	return b.String()
 }

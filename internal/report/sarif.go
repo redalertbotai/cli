@@ -64,6 +64,9 @@ type sarifCoverage struct {
 	FailedBatchFiles []string               `json:"failedBatchFiles"`
 	ContextFiles     int                    `json:"contextFiles"`
 	ContextOmitted   []sarifContextOmission `json:"contextOmitted"`
+	// Worktree is the normalized working tree state (clean, dirty or unknown).
+	// The full list of paths stays in the JSON and Markdown reports.
+	Worktree string `json:"worktree"`
 }
 
 // sarifContextOmission is one context omission with its omitted and included batches.
@@ -193,14 +196,15 @@ func buildSARIFLog(r domain.ConsolidatedReport, opts RenderOptions) sarifLog {
 				Rules:          sortedRules(rules),
 			}},
 			Results:    results,
-			Properties: sarifProperties{RedalertCoverage: buildSARIFCoverage(r.Coverage)},
+			Properties: sarifProperties{RedalertCoverage: buildSARIFCoverage(r.Coverage, r.Metadata)},
 		}},
 	}
 }
 
 // buildSARIFCoverage maps the domain coverage onto the SARIF run properties.
-// Every list is non-nil so the object always serializes with arrays.
-func buildSARIFCoverage(c domain.Coverage) sarifCoverage {
+// Every list is non-nil so the object always serializes with arrays. The worktree
+// state comes from the normalized report metadata.
+func buildSARIFCoverage(c domain.Coverage, meta domain.ReportMetadata) sarifCoverage {
 	inScope, analyzed := coverageFileCounts(c)
 	failed := make([]string, 0, len(c.FailedBatchFiles))
 	failed = append(failed, c.FailedBatchFiles...)
@@ -219,6 +223,7 @@ func buildSARIFCoverage(c domain.Coverage) sarifCoverage {
 		FailedBatchFiles: failed,
 		ContextFiles:     c.ContextFiles,
 		ContextOmitted:   omitted,
+		Worktree:         string(normalizedWorktreeMeta(meta).State),
 	}
 }
 

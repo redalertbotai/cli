@@ -59,13 +59,14 @@ func TestWalkClassifiesFilesAndManifests(t *testing.T) {
 		t.Errorf("Manifests = %v, want %v", manifests, wantManifests)
 	}
 
-	// Lockfile is ignored; the unclassified markdown file is omitted entirely.
+	// Lockfile is ignored; the unclassified markdown file is recorded as
+	// not_source (path only), never dropped silently.
 	skipped := skipMap(got.Skipped)
 	if skipped["web/package-lock.json"] != domain.SkipReasonIgnored {
 		t.Errorf("lockfile reason = %q, want %q", skipped["web/package-lock.json"], domain.SkipReasonIgnored)
 	}
-	if _, ok := skipped["src/notes.md"]; ok {
-		t.Errorf("unclassified text file must not be listed as skipped")
+	if r := skipped["src/notes.md"]; r != domain.SkipReasonNotSource {
+		t.Errorf("unclassified text file reason = %q, want %q", r, domain.SkipReasonNotSource)
 	}
 }
 
@@ -91,6 +92,8 @@ func TestWalkSkipReasons(t *testing.T) {
 	}
 
 	wantSkipped := map[string]string{
+		".gitignore":       domain.SkipReasonNotSource,
+		".redalertignore":  domain.SkipReasonNotSource,
 		".env":             domain.SkipReasonSensitive,
 		"config/id_rsa":    domain.SkipReasonSensitive,
 		"certs/server.pem": domain.SkipReasonSensitive,

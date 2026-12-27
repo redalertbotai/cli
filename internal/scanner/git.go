@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/redalertbotai/cli/internal/domain"
@@ -112,6 +113,46 @@ func (g *GitCLI) HeadSHA(ctx context.Context, root string) string {
 	return g.revParse(ctx, root, "HEAD")
 }
 
+// WorktreeStatus reports the working tree state relative to root, listing the
+// paths changed or untracked under root when dirty. It runs
+// `git -C root rev-parse --show-prefix` to map porcelain paths (which are
+// relative to the repository root) onto the scan root, then parses
+// `git -C root status --porcelain=v1 -z --untracked-files=all`. It is
+// best-effort: a cancelled context, missing git binary, non-repository root,
+// failed command or malformed output yields WorktreeUnknown with no files and
+// never an error. It reads no file content, logs no paths and makes no network
+// access.
+func (g *GitCLI) WorktreeStatus(ctx context.Context, root string) domain.WorktreeStatus {
+	unknown := domain.WorktreeStatus{State: domain.WorktreeUnknown, Files: []string{}}
+	if ctx.Err() != nil {
+		return unknown
+	}
+	bin, err := g.lookPath(gitBinary)
+	if err != nil {
+		return unknown
+	}
+	if err := g.checkWorkTree(ctx, bin, root); err != nil {
+		return unknown
+	}
+	// The prefix is the path from the repository root to the scan root, with a
+	// trailing slash (empty when the scan root is the repository root). It is
+	// read directly through g.run because revParse masks errors.
+	prefixOut, err := g.run(ctx, bin, root, "rev-parse", "--show-prefix")
+	if err != nil {
+		return unknown
+	}
+	prefix := strings.TrimSpace(string(prefixOut))
+	statusOut, err := g.run(ctx, bin, root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	if err != nil {
+		return unknown
+	}
+	files := parsePorcelainWorktree(statusOut, prefix)
+	if len(files) == 0 {
+		return domain.WorktreeStatus{State: domain.WorktreeClean, Files: []string{}}
+	}
+	return domain.WorktreeStatus{State: domain.WorktreeDirty, Files: files}
+}
+
 // revParse runs `git rev-parse <args>` and returns the trimmed single-line
 // result, or "" on any failure. It never reports errors to the caller.
 func (g *GitCLI) revParse(ctx context.Context, root string, args ...string) string {
@@ -194,4 +235,76 @@ func parseNulSeparated(out []byte) []string {
 		paths = append(paths, filepath.ToSlash(string(entry)))
 	}
 	return paths
+}
+
+// parsePorcelainWorktree extracts the changed and untracked paths from
+// `git status --porcelain=v1 -z` output and returns them relative to the scan
+// root, sorted and de-duplicated. Each record is `XY path` (a leading status
+// byte, a second status byte, a space and the path) or, for renames and
+// copies, `XY newpath` followed by a separate original-path record. Every
+// non-empty path outside the scan root (given by prefix) is dropped. The input
+// is never mutated.
+func parsePorcelainWorktree(out []byte, prefix string) []string {
+	var files []string
+	tokens := bytes.Split(out, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		token := string(tokens[i])
+		if len(token) < 4 || token[2] != ' ' {
+			continue
+		}
+		x, y := token[0], token[1]
+		path := token[3:]
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			// A rename/copy carries the original path in the next record.
+			i++
+		}
+		if rel, ok := worktreePathRelativeToRoot(path, prefix); ok {
+			files = append(files, rel)
+		}
+	}
+	return sortedUniquePaths(files)
+}
+
+// worktreePathRelativeToRoot returns path (relative to the repository root)
+// made relative to prefix (the scan-root prefix of the repository), reporting
+// false when path is outside the scan root.
+func worktreePathRelativeToRoot(path, prefix string) (string, bool) {
+	path = filepath.ToSlash(path)
+	if path == "" {
+		return "", false
+	}
+	prefix = filepath.ToSlash(prefix)
+	if prefix == "" {
+		return path, true
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	if !strings.HasPrefix(path, prefix) {
+		return "", false
+	}
+	rel := strings.TrimPrefix(path, prefix)
+	if rel == "" {
+		return "", false
+	}
+	return rel, true
+}
+
+// sortedUniquePaths returns the sorted, de-duplicated, non-empty paths as a
+// non-nil slice.
+func sortedUniquePaths(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, p := range in {
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }

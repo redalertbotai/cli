@@ -36,6 +36,10 @@ const (
 	// SkipReasonContextBudget marks a context candidate (or project doc) that did not fit
 	// the per-batch context budget or the docs byte limit. It is reported, never silently dropped.
 	SkipReasonContextBudget = "context_budget_exceeded"
+	// SkipReasonNotSource marks a regular, non-empty text file that is not sent for
+	// analysis because it is not source code, a manifest, curated infrastructure or
+	// project documentation. Only the path is recorded; its content is never kept.
+	SkipReasonNotSource = "not_source"
 )
 
 // Stack identifies a detected technology stack, for example "go" or "java-spring".

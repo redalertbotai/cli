@@ -35,11 +35,16 @@ type jsonReport struct {
 }
 
 type jsonMetadata struct {
-	Scope      string   `json:"scope"`
-	Branch     string   `json:"branch"`
-	CommitSHA  string   `json:"commitSha"`
-	Stacks     []string `json:"stacks"`
-	DurationMs int64    `json:"durationMs"`
+	Scope     string   `json:"scope"`
+	Branch    string   `json:"branch"`
+	CommitSHA string   `json:"commitSha"`
+	Stacks    []string `json:"stacks"`
+	// Worktree is the normalized working tree state (clean, dirty or unknown).
+	Worktree string `json:"worktree"`
+	// WorktreeFiles lists changed or untracked paths (always an array, never
+	// null; empty when not dirty).
+	WorktreeFiles []string `json:"worktreeFiles"`
+	DurationMs    int64    `json:"durationMs"`
 }
 
 type jsonSummary struct {
@@ -96,6 +101,9 @@ type jsonCoverage struct {
 	// ContextOmitted lists context candidates left out by the budget in at least
 	// one eligible batch; always an array, never null.
 	ContextOmitted []jsonContextOmission `json:"contextOmitted"`
+	// IgnoredNotInspected is true when ignored or sensitive files were skipped
+	// without inspection (they may contain secrets; no content is read).
+	IgnoredNotInspected bool `json:"ignoredNotInspected"`
 }
 
 // jsonAnalysisCoverage mirrors the engine's analysisCoverage block (camelCase).
@@ -122,14 +130,25 @@ type jsonChecklistCoverage struct {
 }
 
 type jsonScaCoverage struct {
-	Status                string   `json:"status"`
-	Manifests             int      `json:"manifests"`
-	DependenciesExtracted int      `json:"dependenciesExtracted"`
-	DependenciesQueried   int      `json:"dependenciesQueried"`
-	AdvisoryDBIngestedAt  string   `json:"advisoryDbIngestedAt"`
-	CoveredEcosystems     []string `json:"coveredEcosystems"`
-	ObservedEcosystems    []string `json:"observedEcosystems"`
-	UncoveredEcosystems   []string `json:"uncoveredEcosystems"`
+	Status                 string                 `json:"status"`
+	Manifests              int                    `json:"manifests"`
+	DependenciesExtracted  int                    `json:"dependenciesExtracted"`
+	DependenciesQueried    int                    `json:"dependenciesQueried"`
+	DependenciesUnresolved int                    `json:"dependenciesUnresolved"`
+	ManifestCoverage       []jsonManifestCoverage `json:"manifestCoverage"`
+	AdvisoryDBIngestedAt   string                 `json:"advisoryDbIngestedAt"`
+	CoveredEcosystems      []string               `json:"coveredEcosystems"`
+	ObservedEcosystems     []string               `json:"observedEcosystems"`
+	UncoveredEcosystems    []string               `json:"uncoveredEcosystems"`
+}
+
+// jsonManifestCoverage is the per-manifest SCA breakdown, keyed by (path, ecosystem).
+type jsonManifestCoverage struct {
+	Path                   string `json:"path"`
+	Ecosystem              string `json:"ecosystem"`
+	DependenciesExtracted  int    `json:"dependenciesExtracted"`
+	DependenciesQueried    int    `json:"dependenciesQueried"`
+	DependenciesUnresolved int    `json:"dependenciesUnresolved"`
 }
 
 type jsonDiagnostics struct {

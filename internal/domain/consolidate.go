@@ -16,6 +16,10 @@ type ReportMetadata struct {
 	CommitSHA string
 	Stacks    []string
 	Duration  time.Duration
+	// Worktree is the working tree state (clean, dirty or unknown).
+	Worktree WorktreeState
+	// WorktreeFiles lists changed or untracked paths when Worktree is dirty.
+	WorktreeFiles []string
 }
 
 // ReportSummary holds per-severity counts across code findings and SCA

@@ -103,6 +103,7 @@ func TestWireGoldenCompleteFixtureDecodesWithoutLoss(t *testing.T) {
 			Manifests:             1,
 			DependenciesExtracted: 10,
 			DependenciesQueried:   10,
+			ManifestCoverage:      []domain.ManifestCoverage{},
 			AdvisoryDBIngestedAt:  "2026-12-01T00:00:00Z",
 			CoveredEcosystems:     []string{"maven"},
 			ObservedEcosystems:    []string{"maven"},
@@ -188,6 +189,156 @@ func TestWireGoldenRenamedTagIsDetected(t *testing.T) {
 	}
 	if deps := dependenciesFromWire(wire.Dependencies, discardTestLogger()); deps[0].Ecosystem != "" {
 		t.Fatal("ecosystem survived a renamed key: the wire tag is not json:\"ecosystem\"")
+	}
+}
+
+// TestWireGoldenScaCompletenessFixtureDecodesLossless proves the additive
+// completeness fields (dependenciesUnresolved and manifestCoverage) decode
+// verbatim, including a non-Maven entry, so the wire never hardcodes maven/pom.
+func TestWireGoldenScaCompletenessFixtureDecodesLossless(t *testing.T) {
+	raw := loadAPIFixture(t, "analysis_sca_completeness.json")
+	keys := fixtureKeys(t, raw)
+	for _, k := range []string{"manifestCoverage", "dependenciesUnresolved", "ecosystem"} {
+		if !keys[k] {
+			t.Fatalf("completeness fixture missing key %q: golden contract is broken", k)
+		}
+	}
+
+	wire := decodeAnalysisFixture(t, "analysis_sca_completeness.json")
+	cov := coverageFromWire(wire.AnalysisCoverage)
+	if cov == nil {
+		t.Fatal("AnalysisCoverage = nil, want the coverage block")
+	}
+	want := domain.ScaCoverage{
+		Status:                 domain.ScaStatusDegraded,
+		Manifests:              2,
+		DependenciesExtracted:  21,
+		DependenciesQueried:    11,
+		DependenciesUnresolved: 10,
+		ManifestCoverage: []domain.ManifestCoverage{
+			{Path: "pom.xml", Ecosystem: "maven", DependenciesExtracted: 13, DependenciesQueried: 5, DependenciesUnresolved: 8},
+			{Path: "web/package.json", Ecosystem: "npm", DependenciesExtracted: 8, DependenciesQueried: 6, DependenciesUnresolved: 2},
+		},
+		AdvisoryDBIngestedAt: "2026-12-01T00:00:00Z",
+		CoveredEcosystems:    []string{"maven", "npm"},
+		ObservedEcosystems:   []string{"maven", "npm"},
+		UncoveredEcosystems:  []string{},
+	}
+	if !reflect.DeepEqual(cov.Sca, want) {
+		t.Errorf("sca coverage mismatch:\n got %+v\nwant %+v", cov.Sca, want)
+	}
+	if cov.Sca.DependenciesUnresolved != 10 {
+		t.Errorf("DependenciesUnresolved = %d, want 10", cov.Sca.DependenciesUnresolved)
+	}
+}
+
+// TestWireGoldenLegacyFixturesDefaultCompleteness proves the legacy fixtures,
+// which carry an sca block without the additive fields, decode with
+// DependenciesUnresolved=0 and an empty but non-nil ManifestCoverage.
+func TestWireGoldenLegacyFixturesDefaultCompleteness(t *testing.T) {
+	for _, name := range []string{"analysis_complete.json", "analysis_sca_uncovered.json"} {
+		t.Run(name, func(t *testing.T) {
+			cov := coverageFromWire(decodeAnalysisFixture(t, name).AnalysisCoverage)
+			if cov == nil {
+				t.Fatalf("%s: AnalysisCoverage = nil, want the coverage block", name)
+			}
+			if cov.Sca.DependenciesUnresolved != 0 {
+				t.Errorf("%s: DependenciesUnresolved = %d, want 0", name, cov.Sca.DependenciesUnresolved)
+			}
+			if cov.Sca.ManifestCoverage == nil {
+				t.Fatalf("%s: ManifestCoverage = nil, want empty non-nil slice", name)
+			}
+			if len(cov.Sca.ManifestCoverage) != 0 {
+				t.Errorf("%s: ManifestCoverage = %+v, want empty", name, cov.Sca.ManifestCoverage)
+			}
+		})
+	}
+}
+
+// TestWireCoverageFromWireNullAndMissingCompletenessFields proves that a nil
+// or null manifestCoverage becomes an empty non-nil slice and that an absent
+// dependenciesUnresolved decodes to 0, even when the sca block is present.
+func TestWireCoverageFromWireNullAndMissingCompletenessFields(t *testing.T) {
+	w := &analysisCoverageWire{}
+	cov := coverageFromWire(w)
+	if cov == nil {
+		t.Fatal("AnalysisCoverage = nil, want the coverage block")
+	}
+	if cov.Sca.DependenciesUnresolved != 0 {
+		t.Errorf("DependenciesUnresolved = %d, want 0", cov.Sca.DependenciesUnresolved)
+	}
+	if cov.Sca.ManifestCoverage == nil {
+		t.Fatalf("ManifestCoverage = nil, want empty non-nil slice")
+	}
+	if len(cov.Sca.ManifestCoverage) != 0 {
+		t.Errorf("ManifestCoverage = %+v, want empty", cov.Sca.ManifestCoverage)
+	}
+
+	nullWire := &analysisCoverageWire{Sca: &scaCoverageWire{
+		Status:           domain.ScaStatusDegraded,
+		ManifestCoverage: nil,
+	}}
+	nullCov := coverageFromWire(nullWire)
+	if nullCov.Sca.ManifestCoverage == nil || len(nullCov.Sca.ManifestCoverage) != 0 {
+		t.Errorf("null manifestCoverage ManifestCoverage = %+v, want empty non-nil", nullCov.Sca.ManifestCoverage)
+	}
+}
+
+// TestWireCoverageUnknownCompletenessFieldsIgnored proves unknown extra fields
+// in the sca block remain ignored while the known additive fields still decode.
+func TestWireCoverageUnknownCompletenessFieldsIgnored(t *testing.T) {
+	body := []byte(`{
+		"analysisCoverage": {
+			"sca": {
+				"status": "degraded",
+				"manifests": 1,
+				"dependenciesExtracted": 13,
+				"dependenciesQueried": 5,
+				"dependenciesUnresolved": 8,
+				"futureField": {"nested": true},
+				"manifestCoverage": [
+					{"path": "pom.xml", "ecosystem": "maven", "dependenciesExtracted": 13, "dependenciesQueried": 5, "dependenciesUnresolved": 8, "extra": "ignored"}
+				]
+			}
+		}
+	}`)
+	var wire analysisWire
+	if err := json.Unmarshal(body, &wire); err != nil {
+		t.Fatalf("decode with unknown fields: %v", err)
+	}
+	cov := coverageFromWire(wire.AnalysisCoverage)
+	if cov == nil {
+		t.Fatal("AnalysisCoverage = nil, want the coverage block")
+	}
+	if cov.Sca.DependenciesUnresolved != 8 {
+		t.Errorf("DependenciesUnresolved = %d, want 8", cov.Sca.DependenciesUnresolved)
+	}
+	if len(cov.Sca.ManifestCoverage) != 1 {
+		t.Fatalf("ManifestCoverage = %+v, want exactly one entry", cov.Sca.ManifestCoverage)
+	}
+	got := cov.Sca.ManifestCoverage[0]
+	want := domain.ManifestCoverage{Path: "pom.xml", Ecosystem: "maven", DependenciesExtracted: 13, DependenciesQueried: 5, DependenciesUnresolved: 8}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ManifestCoverage[0] = %+v, want %+v", got, want)
+	}
+}
+
+// TestWireGoldenCompletenessFieldsNeverSentInRequest proves the additive
+// completeness fields stay a response-only contract: they never appear in the
+// submission payload, so the request envelope is byte-for-byte unchanged.
+func TestWireGoldenCompletenessFieldsNeverSentInRequest(t *testing.T) {
+	batch := domain.AnalysisBatch{
+		Index: 1, Total: 1,
+		Files: []domain.BatchFile{{Path: "a.go", Language: "go", Role: domain.RoleService, Content: []byte("x")}},
+	}
+	raw, err := json.Marshal(requestFrom(batch, testMeta()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"manifestCoverage", "dependenciesUnresolved", "analysisCoverage"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("request payload leaks response-only field %q: %s", forbidden, raw)
+		}
 	}
 }
 

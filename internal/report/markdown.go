@@ -65,6 +65,7 @@ func writeMarkdownHeader(b *strings.Builder, m domain.ReportMetadata, opts Rende
 	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownScope, inlineOrDash(m.Scope))
 	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownBranch, inlineOrDash(m.Branch))
 	fmt.Fprintf(b, "- **%s:** %s\n", text.markdownCommitSHA, inlineOrDash(m.CommitSHA))
+	writeMarkdownWorktree(b, m, text)
 
 	stacks := make([]string, 0, len(m.Stacks))
 	for _, s := range m.Stacks {
@@ -81,6 +82,30 @@ func writeMarkdownHeader(b *strings.Builder, m domain.ReportMetadata, opts Rende
 		fmt.Fprintf(b, "- **%s:** redalert v%s\n", text.markdownGenerator, v)
 	}
 	b.WriteString("\n")
+}
+
+// writeMarkdownWorktree renders the normalized working tree state right after
+// the commit SHA. A dirty tree lists the changed/untracked paths (capped like
+// skipped paths); an unknown state carries a localized note while keeping the
+// "unknown" token. Only paths and state are written, never content.
+func writeMarkdownWorktree(b *strings.Builder, m domain.ReportMetadata, text *reportCatalog) {
+	wt := normalizedWorktreeMeta(m)
+	state := escapeMDInline(string(wt.State))
+	switch wt.State {
+	case domain.WorktreeDirty:
+		fmt.Fprintf(b, "- **%s:** %s (%s)\n", text.worktreeLabel, state, fmt.Sprintf(text.worktreeFilesFmt, len(wt.Files)))
+		shown, more := capPaths(wt.Files)
+		for _, p := range shown {
+			fmt.Fprintf(b, "  - %s\n", inlineOrDash(p))
+		}
+		if more > 0 {
+			b.WriteString("  - " + fmt.Sprintf(text.skippedMoreFmt, more) + "\n")
+		}
+	case domain.WorktreeUnknown:
+		fmt.Fprintf(b, "- **%s:** %s (%s)\n", text.worktreeLabel, state, escapeMDInline(text.worktreeUnknownNote))
+	default:
+		fmt.Fprintf(b, "- **%s:** %s\n", text.worktreeLabel, state)
+	}
 }
 
 func writeMarkdownExecutiveSummary(b *strings.Builder, r domain.ConsolidatedReport, text *reportCatalog) {
@@ -174,13 +199,16 @@ func scaEmptyMessage(c *domain.AnalysisCoverage, text *reportCatalog) string {
 	return scaCoverageMessage(c.Sca, text, escapeMDInline)
 }
 
-// scaCoverageMessage maps the SCA status and ecosystem coverage to a message.
+// scaCoverageMessage maps the effective SCA status and ecosystem coverage to a
+// message. It never returns a conclusive "no vulnerabilities" claim for an
+// effective degraded state: degraded combines the unresolved, not-queried and
+// uncovered phrases that apply (or falls back to the generic degraded text).
 // The sanitize function is renderer-specific (Markdown or terminal) and is
 // applied to every engine-provided value that is interpolated.
 func scaCoverageMessage(s domain.ScaCoverage, text *reportCatalog, sanitize func(string) string) string {
-	switch s.Status {
+	switch domain.EffectiveScaStatus(s) {
 	case domain.ScaStatusDegraded:
-		return fmt.Sprintf(text.scaStatusDegradedText, sanitize(s.Status))
+		return degradedScaMessage(s, text, sanitize)
 	case domain.ScaStatusDisabled:
 		return fmt.Sprintf(text.scaStatusDisabledText, sanitize(s.Status))
 	case domain.ScaStatusSkipped:
@@ -200,6 +228,31 @@ func scaCoverageMessage(s domain.ScaCoverage, text *reportCatalog, sanitize func
 		covered = joinSanitized(list, sanitize)
 	}
 	return fmt.Sprintf(text.scaNoVulnsCoveredFmt, covered)
+}
+
+// degradedScaMessage builds the message for an effective degraded SCA state. It
+// combines the unresolved, not-queried and uncovered phrases that apply; when
+// none applies it falls back to the generic degraded text. It never returns the
+// conclusive "no vulnerabilities" message.
+func degradedScaMessage(s domain.ScaCoverage, text *reportCatalog, sanitize func(string) string) string {
+	var phrases []string
+	if s.DependenciesUnresolved > 0 {
+		phrases = append(phrases, fmt.Sprintf(text.scaStatusDegradedUnresolved, s.DependenciesUnresolved))
+	}
+	if gap := s.DependenciesExtracted - s.DependenciesQueried - s.DependenciesUnresolved; gap > 0 {
+		phrases = append(phrases, fmt.Sprintf(text.scaStatusDegradedNotQueried, gap))
+	}
+	if list := sortedUniqueNonEmpty(s.UncoveredEcosystems); len(list) > 0 {
+		phrases = append(phrases, fmt.Sprintf(text.scaUncoveredFmt, joinSanitized(list, sanitize)))
+	}
+	if len(phrases) == 0 {
+		return fmt.Sprintf(text.scaStatusDegradedText, sanitize(s.Status))
+	}
+	sentence := strings.Join(phrases, "; ")
+	if !strings.HasSuffix(sentence, ".") {
+		sentence += "."
+	}
+	return strings.ToUpper(sentence[:1]) + sentence[1:]
 }
 
 // joinSanitized applies sanitize to each value and joins them with ", ".
@@ -311,6 +364,7 @@ func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.
 		b.WriteString(text.markdownNoSkipped + "\n\n")
 	} else {
 		writeMarkdownSkippedGroups(b, c.Skipped, text)
+		writeMarkdownUninspectedWarning(b, c.Skipped, text)
 	}
 
 	writeMarkdownNotEvaluated(b, c.NotEvaluated, text)
@@ -326,7 +380,16 @@ func writeMarkdownCoverage(b *strings.Builder, c domain.Coverage, errs []domain.
 	}
 
 	if ac != nil {
-		writeMarkdownAnalysisCoverage(b, ac, text)
+		writeMarkdownAnalysisCoverage(b, ac, c.TotalBatches, text)
+	}
+}
+
+// writeMarkdownUninspectedWarning declares that ignored or sensitive files were
+// skipped without inspection and may contain secrets. It is emitted after the
+// skipped groups and never reads or prints any file content.
+func writeMarkdownUninspectedWarning(b *strings.Builder, skipped []domain.SkippedFile, text *reportCatalog) {
+	if count, _, _ := uninspectedSkipped(skipped); count > 0 {
+		b.WriteString(text.coverageUninspectedWarningFmt + "\n\n")
 	}
 }
 
@@ -432,15 +495,27 @@ func writeMarkdownSkippedGroups(b *strings.Builder, files []domain.SkippedFile, 
 // writeMarkdownAnalysisCoverage renders the engine coverage block: SCA status,
 // manifest/dependency counters and diagnostics. Engine knowledge telemetry is
 // intentionally omitted from the report and kept only in --verbose diagnostics.
-// Only counts and states are written, never content.
-func writeMarkdownAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCoverage, text *reportCatalog) {
+// Only counts and states are written, never content. totalBatches comes from the
+// scan coverage and drives the legacy aggregation note.
+func writeMarkdownAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCoverage, totalBatches int, text *reportCatalog) {
 	s := ac.Sca
 	fmt.Fprintf(b, "### %s\n\n", text.coverageScaTitle)
-	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaStatus, scaStatusLabel(s.Status, text))
+	fmt.Fprintf(b, "- **%s:** %s\n", text.coverageScaStatus, scaStatusLabel(domain.EffectiveScaStatus(s), text))
 	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageScaManifests, s.Manifests)
-	fmt.Fprintf(b, "- **%s:** %d\n\n", text.coverageScaDependencies, s.DependenciesQueried)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageScaExtracted, s.DependenciesExtracted)
+	fmt.Fprintf(b, "- **%s:** %d\n", text.coverageScaDependencies, s.DependenciesQueried)
+	if s.DependenciesUnresolved > 0 {
+		fmt.Fprintf(b, "- **%s:** %d\n", text.coverageScaUnresolved, s.DependenciesUnresolved)
+	}
+	if gap := s.DependenciesExtracted - s.DependenciesQueried - s.DependenciesUnresolved; gap > 0 {
+		fmt.Fprintf(b, "- **%s:** %d\n", text.coverageScaNotQueried, gap)
+	}
+	b.WriteString("\n")
 	if list := sortedUniqueNonEmpty(s.UncoveredEcosystems); len(list) > 0 {
 		fmt.Fprintf(b, "%s\n\n", fmt.Sprintf(text.coverageScaUncoveredNoteFmt, joinSanitized(list, escapeMDInline)))
+	}
+	if len(s.ManifestCoverage) == 0 && s.Manifests > 0 && totalBatches > 1 {
+		b.WriteString(text.coverageScaLegacyAggregate + "\n\n")
 	}
 
 	d := ac.Diagnostics
@@ -455,9 +530,12 @@ func writeMarkdownAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCovera
 	}
 }
 
-// scaStatusLabel maps the engine SCA status onto the user-facing label shown in
-// the report: Completed, Partial or Unavailable. Unknown and empty statuses are
-// reported as Unavailable rather than implying a conclusion.
+// scaStatusLabel maps an (already effective) engine SCA status onto the
+// user-facing label shown in the report: Completed, Partial or Unavailable.
+// Callers pass domain.EffectiveScaStatus(s) so a reported "ok" that left
+// dependencies unresolved/not queried or observed an uncovered ecosystem is
+// rendered as Partial. Unknown and empty statuses are reported as Unavailable
+// rather than implying a conclusion.
 func scaStatusLabel(status string, text *reportCatalog) string {
 	switch status {
 	case domain.ScaStatusOK:

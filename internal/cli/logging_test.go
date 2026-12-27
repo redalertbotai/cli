@@ -83,12 +83,16 @@ func TestLogAnalysisCoverageEmitsKnowledgeOnlyAtDebug(t *testing.T) {
 			Checklists:        domain.ChecklistCoverage{Contexts: 2, StackItems: 5, StackIDs: []string{"stack-x"}},
 		},
 		Sca: domain.ScaCoverage{
-			Status:               domain.ScaStatusOK,
-			Manifests:            1,
-			AdvisoryDBIngestedAt: "2026-12-01T00:00:00Z",
-			CoveredEcosystems:    []string{"maven"},
-			ObservedEcosystems:   []string{"go", "maven"},
-			UncoveredEcosystems:  []string{"go"},
+			Status:                 domain.ScaStatusDegraded,
+			Manifests:              1,
+			DependenciesExtracted:  13,
+			DependenciesQueried:    5,
+			DependenciesUnresolved: 8,
+			ManifestCoverage:       []domain.ManifestCoverage{{Path: "pom.xml", Ecosystem: "maven", DependenciesExtracted: 13, DependenciesQueried: 5, DependenciesUnresolved: 8}},
+			AdvisoryDBIngestedAt:   "2026-12-01T00:00:00Z",
+			CoveredEcosystems:      []string{"maven"},
+			ObservedEcosystems:     []string{"go", "maven"},
+			UncoveredEcosystems:    []string{"go"},
 		},
 	}
 
@@ -97,9 +101,17 @@ func TestLogAnalysisCoverageEmitsKnowledgeOnlyAtDebug(t *testing.T) {
 	for _, want := range []string{
 		"engine knowledge coverage", "queries=9", "chunks=4", "auth-surface", "stack-x",
 		"engine SCA coverage", "advisory_db_ingested_at=2026-12-01T00:00:00Z", "uncovered_ecosystems",
+		"dependencies_unresolved=8", "manifest_coverage=1",
 	} {
 		if !strings.Contains(debug.String(), want) {
 			t.Fatalf("debug log missing %q:\n%s", want, debug.String())
+		}
+	}
+	// The SCA counters stay content-free: neither manifest paths nor any content
+	// may leak into the telemetry line.
+	for _, forbidden := range []string{"pom.xml", "manifestCoverage="} {
+		if strings.Contains(debug.String(), forbidden) {
+			t.Fatalf("debug log leaked %q:\n%s", forbidden, debug.String())
 		}
 	}
 

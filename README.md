@@ -373,7 +373,7 @@ precedence over the stored key; prefer it or the hidden prompt over
 | `--no-compression` | `false` | Send analysis batches as plain JSON, without `Content-Encoding: gzip`. Useful for troubleshooting, and for staging smokes until the API accepts gzip (see [Operational note](#operational-note-no-compression)). |
 | `--poll-timeout` | `360s` | Maximum time to wait for each batch analysis per phase: once while it is queued and, separately, once while it is processing (each phase starts its own deadline). The default is a 30-second margin over the server's 330-second job timeout. Must be positive. |
 | `--max-rate-wait` | `5m` | Maximum **own** wait a batch accumulates from HTTP `429` responses it received itself, before that batch fails with `RATE_LIMITED`. Time spent in the pacing queue or in a cooldown opened by another batch is not charged to it. Honors the `retryAfterSeconds` body field, then `Retry-After` (seconds or HTTP-date), falling back to `1s`. Quota exhaustion (`PR_ANALYSIS_QUOTA_EXCEEDED_EXCEPTION`) is terminal and is never retried. Must be positive. |
-| `--include-infra` | `false` | Analyze curated infrastructure files: GitHub Actions workflows (`.github/workflows/**/*.yml|yaml`), `Dockerfile*`, `docker-compose*.yml|yaml`, `.goreleaser.yaml|yml`, and `scripts/**/*.sh|ps1`. Without the flag they are not sent and are listed as *not evaluated* in the coverage. The flag still obeys ignore rules, the sensitive-file blocklist, size limits and the batch budget. |
+| `--include-infra` | `false` | Analyze curated infrastructure files: GitHub Actions workflows (`.github/workflows/**/*.yml|yaml`), Dockerfiles (`Dockerfile`, `Dockerfile.*` and `*.Dockerfile`, at any depth), anything under `dockerfiles/**`, `docker-compose*.yml|yaml`, `.goreleaser.yaml|yml`, `scripts/**/*.sh|ps1`, and `*.sh|*.ps1` directly at the scan root. Files under `dockerfiles/` without a strong marker fall back to the Dockerfile language so the directory is never invisible. Without the flag they are not read and are listed as *not evaluated* in the coverage; with it they are sent as primary files of role `config` (no AST, never truncated). The flag still obeys ignore rules, the sensitive-file blocklist, size limits and the batch budget. |
 | `--no-context-config` | `false` | Do not send curated configuration and wiring files (Spring `application*.y*ml`/`application*.properties`, `logback*.xml`, `next.config.*`, Python `settings*.py`/`config*.py`, and similar). Without the flag they are sent as primary files of role `config` and also offered as transversal context to other batches. With the flag they are listed as *not evaluated* and are never read. |
 | `--include-project-docs` | `false` | Send `README.md` and top-level `docs/*.md` as context-only files (`context: true`). They never produce findings and are capped at 32 KiB in total; files beyond the cap are skipped and reported with reason `context_budget_exceeded`. |
 | `--retry-failed-batches` | `1` | Extra submission rounds for batches whose submission failed transiently (`RATE_LIMITED`, `5xx`, transport timeout) before an analysis was accepted. Range `0`..`3`; any other value fails before any network request. `0` disables the retry. The shared pacing/cooldown is kept across rounds, and a batch that already returned an `analysisUuid` is never resubmitted. |
@@ -393,13 +393,51 @@ Dry runs never print file contents.
 Coverage is reported honestly. Two lists are separate:
 
 - **Skipped** (`coverage.skipped`): files or manifests omitted for a reason
-  such as `batch_budget_exceeded`, `oversized` or `binary`.
+  such as `batch_budget_exceeded`, `oversized`, `binary`, `context_budget_exceeded`,
+  `ignored`, `sensitive` or `not_source`. `not_source` marks a regular, non-empty
+  text file that is not source code, a manifest, curated infrastructure or
+  project documentation (for example `README.md`, `LICENSE`, `HELP.md` or a
+  `*.txt` file); only its path is recorded, never its content. Project
+  documentation is also reported as `not_source` when `--include-project-docs`
+  is not set.
 - **Not evaluated** (`coverage.notEvaluated`): curated infrastructure files that
   were left out because `--include-infra` was not set. They were never read or
   sent.
 
-The Markdown and terminal reports group skipped entries by reason and list the
-not-evaluated files, so a clean result is never mistaken for full coverage.
+No regular, non-empty text file in scope is dropped in silence: every one is
+classified into files, manifests, not evaluated or skipped with a deterministic
+reason. Empty files (0 bytes) are not inventoried.
+
+The Markdown and terminal reports group skipped entries by reason (capping each
+group at 10 paths followed by `... and N more`) and list the not-evaluated files,
+so a clean result is never mistaken for full coverage.
+
+When skipped entries include **ignored** or **sensitive** files, the Markdown and
+terminal reports add an explicit warning that those files were **not inspected**
+and may contain secrets; nothing from them is read. The JSON report exposes the
+additive boolean `coverage.ignoredNotInspected` (`true` whenever such entries
+exist, never `null`).
+
+#### Worktree state
+
+The report records whether the working tree was `clean`, `dirty` or `unknown`
+when the scan ran, so a commit SHA is never presented as the exact analyzed
+content when it is not:
+
+- **Markdown and terminal** show a `Worktree:` line next to the commit SHA. When
+  `dirty`, the modified and untracked paths are listed (display capped at 10
+  files followed by `... and N more`). When `unknown` (not a git repository, or
+  `git` unavailable), the report states that the state could not be determined.
+- **JSON** exposes `metadata.worktree` (`clean`|`dirty`|`unknown`) and
+  `metadata.worktreeFiles` (always an array, never `null`, sorted, complete, and
+  empty unless `dirty`).
+- **SARIF** exposes the state in `runs[0].properties.redalertCoverage.worktree`
+  (state only; the full list stays in the JSON and Markdown reports).
+
+Worktree paths are redacted like every other report field and are local-only:
+they are never sent to the API, and the analysis request is unchanged. The
+`git status` call is best-effort, runs only for online scans (not `--dry-run`),
+and never makes the scan fail.
 
 The server's `analysisCoverage` block, when present, describes what the engine
 evaluated: knowledge sources and checklists (`knowledge`), SCA status with
@@ -410,17 +448,58 @@ The Markdown and terminal reports stay focused on the scan result. Engine
 knowledge telemetry (queries, chunks, surface categories and checklists) and the
 advisory database ingestion time are not printed there; they are available only
 in the `--verbose` diagnostic logs. The SCA section shows a friendly status
-(`Completed`, `Partial` or `Unavailable`), the manifest and verified-dependency
-counts, and, only when some discovered ecosystem has no advisory coverage, a note
-naming those ecosystems. Coverage is per ecosystem:
+(`Completed`, `Partial` or `Unavailable`), the distinct manifest count, the
+extracted and verified-dependency counts, and — when some dependencies could not
+be resolved or a discovered ecosystem has no advisory coverage — the affected
+counts and a note naming those ecosystems.
 
-- If SCA reports an observed ecosystem that is **not covered** (for example
-  `go`), the report states that SCA did not evaluate it and draws no conclusion
-  for it. It never says "no vulnerabilities" for an uncovered ecosystem.
-- If every observed ecosystem is covered and there are no dependency findings,
-  the report says no known vulnerabilities were found in the covered manifests.
-- If the server omits `analysisCoverage` (older API), the report uses the generic
-  SCA text and does not invent coverage.
+#### SCA aggregation and honest status
+
+SCA counters are aggregated **per manifest**, not per batch, so the same manifest
+reported by several batches is counted once. The engine returns, per manifest, a
+`manifestCoverage` entry keyed by `(path, ecosystem)`, for any ecosystem
+(`maven`, `npm`, `pip`, `go`, `gradle`, ...):
+
+```json
+"sca": {
+  "status": "degraded",
+  "manifests": 1,
+  "dependenciesExtracted": 13,
+  "dependenciesQueried": 5,
+  "dependenciesUnresolved": 8,
+  "manifestCoverage": [
+    {
+      "path": "pom.xml",
+      "ecosystem": "maven",
+      "dependenciesExtracted": 13,
+      "dependenciesQueried": 5,
+      "dependenciesUnresolved": 8
+    }
+  ]
+}
+```
+
+- **Distinct counts.** `manifests` is the number of distinct `(path, ecosystem)`
+  entries; `dependenciesExtracted`, `dependenciesQueried` and
+  `dependenciesUnresolved` are the sums over those distinct entries.
+- **Line items.** Besides the verified count, the report shows
+  `Dependencies extracted: N`, and — when present — `Unresolved dependencies: N`
+  and `Not queried dependencies: N` (`extracted - queried - unresolved`). These
+  counters are never attributed to a single ecosystem in the summary; the
+  per-manifest breakdown is available in the JSON output.
+- **Honest status.** An engine status of `ok` is downgraded to `degraded` when
+  dependencies remain unresolved, when not every extracted dependency was
+  queried, or when a discovered ecosystem has no advisory coverage. In that state
+  the report never says "SCA ok" or "no vulnerabilities"; it states that
+  dependencies could not be resolved or queried, and/or that some ecosystems were
+  not evaluated. Each uncovered ecosystem draws no conclusion of its own.
+- **Clean result.** Only when every observed ecosystem is covered, no dependency
+  is unresolved or unqueried and there are no dependency findings does the report
+  say that no known vulnerabilities were found in the covered manifests.
+- **Legacy fallback.** When the server omits `manifestCoverage` (older API or
+  engine), the counters fall back to the historical per-batch sums and the report
+  adds a note that per-manifest counts are unavailable for that multi-batch
+  scan. The block still renders without error.
 
 The `analysisCoverage` block is still published in full in the JSON and SARIF
 outputs, so machine consumers keep the complete engine metadata.
@@ -435,7 +514,13 @@ The JSON report keeps `schemaVersion` `1.0`. The following fields are additive:
 | `dependencies[].summary` | Kept for compatibility; populated from the advisory description. |
 | `findings[].impact` | Real-world impact text supplied by the engine, when present. |
 | `coverage.notEvaluated` | Curated infrastructure files left out by default. Always an array. |
+| `coverage.skipped[]` | Skipped paths with `path` and `reason` (`ignored`, `sensitive`, `binary`, `oversized`, `context_budget_exceeded`, `batch_budget_exceeded`, `not_source`). `not_source` carries the path only, never content. |
+| `coverage.ignoredNotInspected` | Boolean; `true` when ignored or sensitive files were skipped without inspection. Always present, never `null`. |
 | `coverage.contextOmitted[]` | Context candidates omitted in at least one eligible batch: `path`, `reason`, `batchIndexes` and `includedBatchIndexes` (batch indexes 1-based, sorted, never null). |
+| `metadata.worktree` | Working tree state at scan time: `clean`, `dirty` or `unknown`. Always a string. |
+| `metadata.worktreeFiles` | Changed/untracked paths relative to the scan root, sorted, redacted; always an array, never `null`, empty unless `dirty`. |
+| `analysisCoverage.sca.dependenciesUnresolved` | Dependencies found but not resolved/queried; `0` when the server omits it. |
+| `analysisCoverage.sca.manifestCoverage[]` | Per-manifest `{path, ecosystem, dependenciesExtracted, dependenciesQueried, dependenciesUnresolved}`; always an array (empty for legacy responses). |
 | `analysisCoverage` | Engine coverage block (omitted when the server does not send it). |
 
 Consumers must ignore fields they do not recognize.
@@ -528,8 +613,11 @@ size. After the batch contents it prints `context omitted (budget): N` and the
 paths omitted in that batch. The coverage line reads `primary files X/Y in
 batches; context files Z distinct; manifests X/Y attached`, followed by the
 *Context omitted from specific batches (budget)* section with each path's
-omitted/included batch indexes (or `not included in any batch`) and the *Not
-evaluated* list. No file content is printed.
+omitted/included batch indexes (or `not included in any batch`), the *Not
+evaluated* list (curated infrastructure left out without `--include-infra`) and
+the *Skipped files* list grouped by reason — including `not_source` for
+unclassified text such as `README.md` when `--include-project-docs` is not set.
+No file content is printed, and `--dry-run` never runs `git status`.
 
 #### Rollout and retention
 
@@ -542,6 +630,30 @@ evaluated* list. No file content is printed.
 - Context files are held in memory for the single invocation only. Source code,
   configuration values and documentation text are never written to disk, cached
   or logged. Logs and reports show paths and counts only.
+
+#### Honest file coverage, SCA completeness and worktree — compatibility
+
+The scanner classification (`not_source`, expanded infrastructure), the
+uninspected warning, and the worktree metadata are local and take effect as soon
+as this CLI version runs; they add no flag, environment variable or dependency.
+
+- **Additive contracts.** The JSON report keeps `schemaVersion` `1.0` and SARIF
+  stays `2.1.0`; the new fields (`coverage.ignoredNotInspected`,
+  `coverage.skipped[]`, `metadata.worktree`, `metadata.worktreeFiles`,
+  `analysisCoverage.sca.dependenciesUnresolved`, `analysisCoverage.sca.manifestCoverage[]`,
+  and `runs[0].properties.redalertCoverage.worktree`) are additions only.
+  Consumers that do not recognize them can ignore them.
+- **Request unchanged.** The `POST /v1/cli/analyses` request and its metadata are
+  byte-identical to earlier versions; worktree state and the new SCA fields are
+  read from the response or computed locally and are never sent.
+- **Distinct SCA counts need the backend.** The per-manifest aggregation
+  (`manifestCoverage`) is only available once the Red Alert Bot backend/engine
+  emits those fields. Against an older server the counters keep the historical
+  per-batch sums, the report adds a note that the per-manifest breakdown is
+  unavailable for multi-batch scans, and rendering succeeds.
+- **No persistence.** Worktree paths, `not_source` paths and the SCA breakdown are
+  metadata only. Nothing is written to disk beyond the optional report (`--out`,
+  mode `0600`) and no file content is included in any of them.
 
 ### Code slicing and batches
 
