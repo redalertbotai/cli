@@ -99,18 +99,33 @@ type reportCatalog struct {
 	coverageScaStatusUnavailable string
 	coverageScaManifests         string
 	coverageScaDependencies      string
+	coverageScaExtracted         string
+	coverageScaUnresolved        string
+	coverageScaNotQueried        string
 	coverageScaUncoveredNoteFmt  string
+	coverageScaLegacyAggregate   string
 	coverageDiagnosticsTitle     string
 	coverageDroppedWarnFmt       string
 	coverageRangeWarnFmt         string
 	coverageNone                 string
 	scaStatusDegradedText        string
+	scaStatusDegradedUnresolved  string
+	scaStatusDegradedNotQueried  string
 	scaStatusDisabledText        string
 	scaStatusSkippedText         string
 	scaStatusUnknownText         string
 	scaUncoveredFmt              string
 	scaNoVulnsCoveredFmt         string
 	skippedMoreFmt               string
+
+	// Files not inspected warning (ignored or sensitive files skipped during scan).
+	coverageUninspectedWarningFmt string
+
+	// Worktree state labels (Markdown and Terminal).
+	worktreeLabel         string
+	worktreeFilesFmt      string
+	worktreeUnknownNote   string
+	terminalWorktreeLabel string
 
 	// Scope, analyzed/context and failed/omitted coverage labels (shared by Markdown and Terminal).
 	coverageInScope                   string
@@ -215,18 +230,29 @@ var englishCatalog = reportCatalog{
 	coverageScaStatusUnavailable:      "Unavailable",
 	coverageScaManifests:              "SCA manifests",
 	coverageScaDependencies:           "Dependencies verified",
+	coverageScaExtracted:              "Dependencies extracted",
+	coverageScaUnresolved:             "Unresolved dependencies",
+	coverageScaNotQueried:             "Not queried dependencies",
 	coverageScaUncoveredNoteFmt:       "The following ecosystems detected in the repository do not yet have automatic advisory scanning: %s.",
+	coverageScaLegacyAggregate:        "This scan aggregated SCA counters per batch; per-manifest counts are unavailable because the server did not return a manifest breakdown.",
 	coverageDiagnosticsTitle:          "Diagnostics",
 	coverageDroppedWarnFmt:            "Warning: %d candidate(s) were dropped during analysis.",
 	coverageRangeWarnFmt:              "Warning: %d line range(s) were adjusted during analysis.",
 	coverageNone:                      "none",
 	scaStatusDegradedText:             "SCA did not complete the evaluation (status: %s). Dependency results may be incomplete.",
+	scaStatusDegradedUnresolved:       "%d dependencies could not be resolved and were not queried",
+	scaStatusDegradedNotQueried:       "%d dependencies were not queried",
 	scaStatusDisabledText:             "SCA did not complete the evaluation (status: %s). No conclusion is drawn about dependencies.",
 	scaStatusSkippedText:              "SCA did not complete the evaluation (status: %s). No conclusion is drawn about dependencies.",
 	scaStatusUnknownText:              "SCA coverage was not reported for this scan; no conclusion is drawn about dependencies.",
 	scaUncoveredFmt:                   "SCA did not evaluate %s; there is no conclusion for those ecosystems.",
 	scaNoVulnsCoveredFmt:              "No known vulnerabilities were found for the covered manifests (%s).",
 	skippedMoreFmt:                    "... and %d more",
+	coverageUninspectedWarningFmt:     "Ignored or sensitive files were not inspected and may contain secrets; no content is read.",
+	worktreeLabel:                     "Worktree",
+	worktreeFilesFmt:                  "%d files",
+	worktreeUnknownNote:               "the working tree state could not be determined",
+	terminalWorktreeLabel:             "Worktree",
 	coverageInScope:                   "Files in scope",
 	coverageAnalyzed:                  "Files analyzed",
 	coverageContextFiles:              "Context files",
@@ -329,18 +355,29 @@ var ptBRCatalog = reportCatalog{
 	coverageScaStatusUnavailable:      "Indisponível",
 	coverageScaManifests:              "Manifestos SCA",
 	coverageScaDependencies:           "Dependências verificadas",
+	coverageScaExtracted:              "Dependências extraídas",
+	coverageScaUnresolved:             "Dependências não resolvidas",
+	coverageScaNotQueried:             "Dependências não consultadas",
 	coverageScaUncoveredNoteFmt:       "Os seguintes ecossistemas detectados no repositório ainda não possuem varredura automática de advisories: %s.",
+	coverageScaLegacyAggregate:        "Esta análise agregou os contadores do SCA por lote; as contagens por manifesto não estão disponíveis porque o servidor não retornou o detalhamento por manifesto.",
 	coverageDiagnosticsTitle:          "Diagnósticos",
 	coverageDroppedWarnFmt:            "Aviso: %d candidato(s) foram descartados durante a análise.",
 	coverageRangeWarnFmt:              "Aviso: %d intervalo(s) de linhas foram ajustados durante a análise.",
 	coverageNone:                      "nenhum",
 	scaStatusDegradedText:             "O SCA não concluiu a avaliação (status: %s). Os resultados de dependências podem estar incompletos.",
+	scaStatusDegradedUnresolved:       "%d dependências não puderam ser resolvidas e não foram consultadas",
+	scaStatusDegradedNotQueried:       "%d dependências não foram consultadas",
 	scaStatusDisabledText:             "O SCA não concluiu a avaliação (status: %s). Nenhuma conclusão é feita sobre as dependências.",
 	scaStatusSkippedText:              "O SCA não concluiu a avaliação (status: %s). Nenhuma conclusão é feita sobre as dependências.",
 	scaStatusUnknownText:              "A cobertura do SCA não foi informada nesta análise; nenhuma conclusão é feita sobre as dependências.",
 	scaUncoveredFmt:                   "O SCA não avaliou %s; não há conclusão para esses ecossistemas.",
 	scaNoVulnsCoveredFmt:              "Nenhuma vulnerabilidade conhecida foi encontrada nos manifestos cobertos (%s).",
 	skippedMoreFmt:                    "... e mais %d",
+	coverageUninspectedWarningFmt:     "Arquivos ignorados ou sensíveis não foram inspecionados e podem conter segredos; nenhum conteúdo é lido.",
+	worktreeLabel:                     "Worktree",
+	worktreeFilesFmt:                  "%d arquivos",
+	worktreeUnknownNote:               "não foi possível determinar o estado do worktree",
+	terminalWorktreeLabel:             "Worktree",
 	coverageInScope:                   "Arquivos no escopo",
 	coverageAnalyzed:                  "Arquivos analisados",
 	coverageContextFiles:              "Arquivos de contexto",

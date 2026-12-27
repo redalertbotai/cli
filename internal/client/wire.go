@@ -246,16 +246,32 @@ type checklistsCoverageWire struct {
 	StackIDs   []string `json:"stackIds"`
 }
 
-// scaCoverageWire is the sca block of analysisCoverage.
+// scaCoverageWire is the sca block of analysisCoverage. DependenciesUnresolved
+// and ManifestCoverage are additive fields: older engines omit them, and they
+// then decode to their zero value (0 and a nil slice) which coverageFromWire
+// normalizes to 0 and an empty, non-nil slice.
 type scaCoverageWire struct {
-	Status                string   `json:"status"`
-	Manifests             int      `json:"manifests"`
-	DependenciesExtracted int      `json:"dependenciesExtracted"`
-	DependenciesQueried   int      `json:"dependenciesQueried"`
-	AdvisoryDBIngestedAt  string   `json:"advisoryDbIngestedAt"`
-	CoveredEcosystems     []string `json:"coveredEcosystems"`
-	ObservedEcosystems    []string `json:"observedEcosystems"`
-	UncoveredEcosystems   []string `json:"uncoveredEcosystems"`
+	Status                 string                 `json:"status"`
+	Manifests              int                    `json:"manifests"`
+	DependenciesExtracted  int                    `json:"dependenciesExtracted"`
+	DependenciesQueried    int                    `json:"dependenciesQueried"`
+	DependenciesUnresolved int                    `json:"dependenciesUnresolved"`
+	ManifestCoverage       []manifestCoverageWire `json:"manifestCoverage"`
+	AdvisoryDBIngestedAt   string                 `json:"advisoryDbIngestedAt"`
+	CoveredEcosystems      []string               `json:"coveredEcosystems"`
+	ObservedEcosystems     []string               `json:"observedEcosystems"`
+	UncoveredEcosystems    []string               `json:"uncoveredEcosystems"`
+}
+
+// manifestCoverageWire is one entry of the additive sca.manifestCoverage
+// breakdown, keyed by (path, ecosystem). It covers any ecosystem (maven, npm,
+// pip, go, ...) and is metadata only: it never carries content or secrets.
+type manifestCoverageWire struct {
+	Path                   string `json:"path"`
+	Ecosystem              string `json:"ecosystem"`
+	DependenciesExtracted  int    `json:"dependenciesExtracted"`
+	DependenciesQueried    int    `json:"dependenciesQueried"`
+	DependenciesUnresolved int    `json:"dependenciesUnresolved"`
 }
 
 // diagnosticsCoverageWire is the diagnostics block of analysisCoverage.
@@ -278,6 +294,7 @@ func coverageFromWire(w *analysisCoverageWire) *domain.AnalysisCoverage {
 			Checklists:        domain.ChecklistCoverage{StackIDs: nonNilStrings(nil)},
 		},
 		Sca: domain.ScaCoverage{
+			ManifestCoverage:    []domain.ManifestCoverage{},
 			CoveredEcosystems:   nonNilStrings(nil),
 			ObservedEcosystems:  nonNilStrings(nil),
 			UncoveredEcosystems: nonNilStrings(nil),
@@ -302,6 +319,8 @@ func coverageFromWire(w *analysisCoverageWire) *domain.AnalysisCoverage {
 		out.Sca.Manifests = s.Manifests
 		out.Sca.DependenciesExtracted = s.DependenciesExtracted
 		out.Sca.DependenciesQueried = s.DependenciesQueried
+		out.Sca.DependenciesUnresolved = s.DependenciesUnresolved
+		out.Sca.ManifestCoverage = manifestCoverageFromWire(s.ManifestCoverage)
 		out.Sca.AdvisoryDBIngestedAt = s.AdvisoryDBIngestedAt
 		out.Sca.CoveredEcosystems = nonNilStrings(s.CoveredEcosystems)
 		out.Sca.ObservedEcosystems = nonNilStrings(s.ObservedEcosystems)
@@ -313,6 +332,25 @@ func coverageFromWire(w *analysisCoverageWire) *domain.AnalysisCoverage {
 			CandidatesDropped:  d.CandidatesDropped,
 			LineRangesAdjusted: d.LineRangesAdjusted,
 		}
+	}
+	return out
+}
+
+// manifestCoverageFromWire maps the additive per-manifest breakdown to the
+// domain type. A nil or absent list becomes an empty, non-nil slice so the
+// report never renders null. Entries are copied in the order received: the
+// path and ecosystem are preserved verbatim, with no assumption about a
+// particular ecosystem or manifest name.
+func manifestCoverageFromWire(in []manifestCoverageWire) []domain.ManifestCoverage {
+	out := make([]domain.ManifestCoverage, 0, len(in))
+	for _, m := range in {
+		out = append(out, domain.ManifestCoverage{
+			Path:                   m.Path,
+			Ecosystem:              m.Ecosystem,
+			DependenciesExtracted:  m.DependenciesExtracted,
+			DependenciesQueried:    m.DependenciesQueried,
+			DependenciesUnresolved: m.DependenciesUnresolved,
+		})
 	}
 	return out
 }

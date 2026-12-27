@@ -88,6 +88,7 @@ func redactReport(r domain.ConsolidatedReport, redactor *domain.Redactor) domain
 		stacks[i] = redact(s)
 	}
 	r.Metadata.Stacks = stacks
+	r.Metadata.WorktreeFiles = redactStrings(r.Metadata.WorktreeFiles, redact)
 
 	findings := make([]domain.Finding, 0, len(r.Findings))
 	for _, f := range r.Findings {
@@ -187,7 +188,23 @@ func redactAnalysisCoverage(c *domain.AnalysisCoverage, redact func(string) stri
 	cp.Sca.CoveredEcosystems = redactStrings(c.Sca.CoveredEcosystems, redact)
 	cp.Sca.ObservedEcosystems = redactStrings(c.Sca.ObservedEcosystems, redact)
 	cp.Sca.UncoveredEcosystems = redactStrings(c.Sca.UncoveredEcosystems, redact)
+	cp.Sca.ManifestCoverage = redactManifestCoverage(c.Sca.ManifestCoverage, redact)
 	return &cp
+}
+
+// redactManifestCoverage returns a fresh slice with every manifest path and
+// ecosystem redacted; the input slice is never mutated and nil stays nil.
+func redactManifestCoverage(in []domain.ManifestCoverage, redact func(string) string) []domain.ManifestCoverage {
+	if in == nil {
+		return nil
+	}
+	out := make([]domain.ManifestCoverage, len(in))
+	for i, m := range in {
+		m.Path = redact(m.Path)
+		m.Ecosystem = redact(m.Ecosystem)
+		out[i] = m
+	}
+	return out
 }
 
 // redactStrings returns a fresh slice with every element redacted; nil stays nil.

@@ -71,8 +71,10 @@ func TestWalkProjectDocsAcceptedAsContextOnly(t *testing.T) {
 	if !reflect.DeepEqual(docs, wantDocs) {
 		t.Fatalf("context docs = %v, want %v", docs, wantDocs)
 	}
-	if _, ok := skipMap(got.Skipped)["docs/sub/x.md"]; ok {
-		t.Error("docs/sub/x.md is out of scope and must not be skipped as a doc")
+	// docs/sub/x.md is not project documentation (docs are not recursive); it is
+	// an ordinary text file recorded as not_source (path only).
+	if r := skipMap(got.Skipped)["docs/sub/x.md"]; r != domain.SkipReasonNotSource {
+		t.Errorf("docs/sub/x.md skip reason = %q, want %q", r, domain.SkipReasonNotSource)
 	}
 }
 
@@ -90,6 +92,9 @@ func TestWalkProjectDocsDisabledNotReadAndNotIncluded(t *testing.T) {
 		t.Fatalf("Files = %v, want none with docs disabled", got.Files)
 	}
 	for _, p := range []string{"README.md", "docs/runbook.md"} {
+		if r := skipMap(got.Skipped)[p]; r != domain.SkipReasonNotSource {
+			t.Errorf("doc %s skip reason = %q, want %q with the flag off", p, r, domain.SkipReasonNotSource)
+		}
 		if n := fsys.reads[p]; n != 0 {
 			t.Errorf("doc %s was read %d time(s) with the flag off; want 0", p, n)
 		}

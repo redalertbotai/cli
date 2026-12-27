@@ -76,8 +76,10 @@ func TestWalkSensitiveAndIgnoredWinOverContextAndDocs(t *testing.T) {
 	if !viteSeen {
 		t.Error("vite.config.ts should be a normal source file")
 	}
-	if _, ok := skipMap(got.Skipped)["docs/sub/x.md"]; ok {
-		t.Error("docs/sub/x.md is out of scope and must not appear as a skip")
+	// docs/sub/x.md is not project documentation (docs are not recursive), so it
+	// is an ordinary text file and now recorded as not_source (path only).
+	if r := skipMap(got.Skipped)["docs/sub/x.md"]; r != domain.SkipReasonNotSource {
+		t.Errorf("docs/sub/x.md skip reason = %q, want %q", r, domain.SkipReasonNotSource)
 	}
 }
 

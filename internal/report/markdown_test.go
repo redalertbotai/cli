@@ -17,6 +17,7 @@ const markdownGolden = `# Red Alert Bot — Security Audit Report
 - **Scope:** full
 - **Branch:** main
 - **Commit SHA:** abc1234
+- **Worktree:** unknown (the working tree state could not be determined)
 - **Stacks:** java-spring
 - **Generator:** redalert v1.2.3
 

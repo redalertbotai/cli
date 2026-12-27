@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,7 +36,11 @@ const onlineAuthStatusBody = `{"valid":true,"tenantSlug":"acme","plan":"pro","qu
 const onlineSubmitBody = `{"analysisUuid":"u-1","status":"QUEUED","statusUrl":"/v1/cli/analyses/u-1","replayed":false,"pollAfterMs":1}`
 
 // fakeGit implements domain.GitClient with fixed answers and no process execution.
-type fakeGit struct{}
+type fakeGit struct {
+	// worktree is returned by WorktreeStatus. The zero value normalizes to
+	// unknown, so tests that assert clean or dirty must set it explicitly.
+	worktree domain.WorktreeStatus
+}
 
 func (fakeGit) ChangedFiles(context.Context, string, domain.GitOpts) ([]string, error) {
 	return nil, nil
@@ -44,6 +49,22 @@ func (fakeGit) ChangedFiles(context.Context, string, domain.GitOpts) ([]string, 
 func (fakeGit) CurrentBranch(context.Context, string) string { return "main" }
 
 func (fakeGit) HeadSHA(context.Context, string) string { return "abc" }
+
+func (f fakeGit) WorktreeStatus(_ context.Context, _ string) domain.WorktreeStatus {
+	return f.worktree
+}
+
+// countingGit wraps fakeGit and counts WorktreeStatus calls, so a dry-run can
+// assert git status was never consulted.
+type countingGit struct {
+	fakeGit
+	calls *atomic.Int32
+}
+
+func (g countingGit) WorktreeStatus(ctx context.Context, root string) domain.WorktreeStatus {
+	g.calls.Add(1)
+	return g.fakeGit.WorktreeStatus(ctx, root)
+}
 
 // findingJSON returns one analysis item with the given severity and fingerprint.
 func findingJSON(severity, fingerprint string) string {
@@ -190,7 +211,8 @@ func execScanOnlineToWriter(t *testing.T, deps scanDeps, stdin string, stdout io
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			cw := newConsoleWriter(cmd.ErrOrStderr(), isTerminalWriter(cmd.ErrOrStderr()) || tty)
 			logger := newLogger(cw, logLevel(verbose, quiet), redactor)
-			ctx := withLogger(cmd.Context(), logger)
+			ctx := withRedactor(cmd.Context(), redactor)
+			ctx = withLogger(ctx, logger)
 			ctx = withConsole(ctx, cw)
 			cmd.SetContext(ctx)
 			return nil
@@ -1028,5 +1050,493 @@ func TestScanOnlineContextFlagsAndRetryWireSubmit(t *testing.T) {
 	}
 	if posts.Load() != before {
 		t.Fatalf("out-of-range --retry-failed-batches must not submit (posts %d -> %d)", before, posts.Load())
+	}
+}
+
+// captureSubmitBody records the request meta of POST /v1/cli/analyses so tests
+// can prove the working tree state never enters the request payload.
+type captureSubmitBody struct {
+	mu   sync.Mutex
+	body []byte
+	raw  string
+}
+
+func (c *captureSubmitBody) snapshot() ([]byte, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.body, c.raw
+}
+
+// newCaptureSubmitServer behaves like newTestServer and additionally records the
+// decoded-agnostic raw and re-encoded POST body of the first submission. It also
+// accepts a per-batch analysisCoverage JSON fragment served on every poll when
+// coverJSON is non-empty (empty keeps the default body without coverage).
+func newCaptureSubmitServer(t *testing.T, items, coverJSON string, capture *captureSubmitBody) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/auth/status":
+			_, _ = io.WriteString(w, onlineAuthStatusBody)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/analyses":
+			posts.Add(1)
+			var body io.Reader = r.Body
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gz, err := gzip.NewReader(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer gz.Close()
+				body = gz
+			}
+			raw, err := io.ReadAll(body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			capture.mu.Lock()
+			if capture.body == nil {
+				capture.body = raw
+				capture.raw = string(raw)
+			}
+			capture.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, onlineSubmitBody)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/analyses/u-1":
+			if coverJSON != "" {
+				_, _ = fmt.Fprintf(w, `{"analysisUuid":"u-1","status":"COMPLETED","resultAvailable":true,"durationMs":10,"items":[%s],"dependencies":[],"analysisCoverage":%s}`, items, coverJSON)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":"u-1","status":"COMPLETED","resultAvailable":true,"durationMs":10,"items":[%s],"dependencies":[]}`, items)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not found"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &posts
+}
+
+// singleBatchWorkspace returns a workspace whose one Go file is sent as a single
+// batch under the default budget.
+func singleBatchWorkspace(t *testing.T) string {
+	t.Helper()
+	return writeOnlineWorkspace(t, map[string]string{
+		"main.go": "package main\nfunc main(){}\n",
+		"go.mod":  "module example.com/app\n\ngo 1.23\n",
+	})
+}
+
+func TestScanOnlineWorktreeDirtyInJSONAndMarkdown(t *testing.T) {
+	root := singleBatchWorkspace(t)
+
+	t.Run("json", func(t *testing.T) {
+		srv, _ := newTestServer(t, "")
+		deps := depsFor(t, srv, onlineAPIKey, false)
+		deps.git = fakeGit{worktree: domain.WorktreeStatus{
+			State: domain.WorktreeDirty,
+			// Unordered and duplicated: normalization sorts and de-duplicates.
+			Files: []string{"src/b.go", "src/a.go", "src/a.go"},
+		}}
+
+		run := execScanOnline(t, deps, "--path", root, "--format", "json", "--yes", "--fail-on", "none")
+		if run.err != nil {
+			t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+		}
+		var report struct {
+			Metadata struct {
+				Worktree      string   `json:"worktree"`
+				WorktreeFiles []string `json:"worktreeFiles"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal([]byte(run.stdout), &report); err != nil {
+			t.Fatalf("stdout is not valid JSON: %v\n%s", err, run.stdout)
+		}
+		if report.Metadata.Worktree != "dirty" {
+			t.Fatalf("metadata.worktree = %q, want dirty", report.Metadata.Worktree)
+		}
+		want := []string{"src/a.go", "src/b.go"}
+		if !reflect.DeepEqual(report.Metadata.WorktreeFiles, want) {
+			t.Fatalf("metadata.worktreeFiles = %v, want %v", report.Metadata.WorktreeFiles, want)
+		}
+		if strings.Contains(run.stderr, "src/a.go") || strings.Contains(run.stderr, "src/b.go") {
+			t.Fatalf("stderr leaked a worktree path:\n%s", run.stderr)
+		}
+	})
+
+	t.Run("markdown", func(t *testing.T) {
+		srv, _ := newTestServer(t, "")
+		deps := depsFor(t, srv, onlineAPIKey, false)
+		deps.git = fakeGit{worktree: domain.WorktreeStatus{
+			State: domain.WorktreeDirty,
+			Files: []string{"src/b.go", "src/a.go"},
+		}}
+
+		run := execScanOnline(t, deps, "--path", root, "--format", "markdown", "--yes", "--fail-on", "none")
+		if run.err != nil {
+			t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+		}
+		for _, want := range []string{"- **Worktree:** dirty (2 files)", "  - src/a.go", "  - src/b.go"} {
+			if !strings.Contains(run.stdout, want) {
+				t.Errorf("markdown missing %q:\n%s", want, run.stdout)
+			}
+		}
+	})
+}
+
+func TestScanOnlineWorktreeRedactsSensitivePath(t *testing.T) {
+	root := singleBatchWorkspace(t)
+	srv, _ := newTestServer(t, "")
+	deps := depsFor(t, srv, onlineAPIKey, false)
+	deps.git = fakeGit{worktree: domain.WorktreeStatus{
+		State: domain.WorktreeDirty,
+		Files: []string{"src/" + onlineAPIKey + ".go"},
+	}}
+
+	run := execScanOnline(t, deps, "--path", root, "--format", "json", "--yes", "--fail-on", "none")
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	if strings.Contains(run.stdout, onlineAPIKey) {
+		t.Fatalf("report leaked the API key through a worktree path:\n%s", run.stdout)
+	}
+	var report struct {
+		Metadata struct {
+			Worktree      string   `json:"worktree"`
+			WorktreeFiles []string `json:"worktreeFiles"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal([]byte(run.stdout), &report); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", err, run.stdout)
+	}
+	if report.Metadata.Worktree != "dirty" || len(report.Metadata.WorktreeFiles) != 1 {
+		t.Fatalf("worktree = %+v, want one redacted dirty file", report.Metadata)
+	}
+	if !strings.Contains(report.Metadata.WorktreeFiles[0], "[REDACTED]") {
+		t.Fatalf("worktree file = %q, want a redacted path", report.Metadata.WorktreeFiles[0])
+	}
+}
+
+func TestScanOnlineWorktreeCleanAndUnknown(t *testing.T) {
+	root := singleBatchWorkspace(t)
+
+	tests := []struct {
+		name  string
+		state domain.WorktreeStatus
+		want  string
+	}{
+		{name: "clean", state: domain.WorktreeStatus{State: domain.WorktreeClean}, want: "clean"},
+		{name: "unknown", state: domain.WorktreeStatus{State: domain.WorktreeUnknown}, want: "unknown"},
+		// A zero-valued status (no state) is normalized to unknown, never claimed clean.
+		{name: "zero value", state: domain.WorktreeStatus{}, want: "unknown"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newTestServer(t, "")
+			deps := depsFor(t, srv, onlineAPIKey, false)
+			deps.git = fakeGit{worktree: tc.state}
+
+			run := execScanOnline(t, deps, "--path", root, "--format", "json", "--yes", "--fail-on", "none")
+			if run.err != nil {
+				t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+			}
+			var report struct {
+				Metadata struct {
+					Worktree      string   `json:"worktree"`
+					WorktreeFiles []string `json:"worktreeFiles"`
+				} `json:"metadata"`
+			}
+			if err := json.Unmarshal([]byte(run.stdout), &report); err != nil {
+				t.Fatalf("stdout is not valid JSON: %v\n%s", err, run.stdout)
+			}
+			if report.Metadata.Worktree != tc.want {
+				t.Fatalf("metadata.worktree = %q, want %q", report.Metadata.Worktree, tc.want)
+			}
+			if len(report.Metadata.WorktreeFiles) != 0 {
+				t.Fatalf("metadata.worktreeFiles = %v, want empty for %s", report.Metadata.WorktreeFiles, tc.want)
+			}
+			if strings.Contains(run.stdout, `"worktreeFiles": null`) {
+				t.Fatalf("worktreeFiles must never be null:\n%s", run.stdout)
+			}
+		})
+	}
+}
+
+// threeBatchCoverageServer serves three queues whose polls all return the same
+// manifestCoverage (pom.xml, 13 extracted / 5 queried / 8 unresolved), so the
+// distinct merge must collapse the identical entries into one manifest.
+func threeBatchCoverageServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	const cover = `{"knowledge":{"enabled":true,"degraded":false,"queries":1,"chunks":1,"surfaceCategories":[],"checklists":{"contexts":0,"stackItems":0,"stackIds":[]}},"sca":{"status":"ok","manifests":1,"dependenciesExtracted":13,"dependenciesQueried":5,"dependenciesUnresolved":8,"manifestCoverage":[{"path":"pom.xml","ecosystem":"maven","dependenciesExtracted":13,"dependenciesQueried":5,"dependenciesUnresolved":8}],"advisoryDbIngestedAt":"2026-01-01T00:00:00Z","coveredEcosystems":["maven"],"observedEcosystems":["maven"],"uncoveredEcosystems":[]},"diagnostics":{"candidatesParsed":0,"candidatesDropped":0,"lineRangesAdjusted":0}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/auth/status":
+			_, _ = io.WriteString(w, onlineAuthStatusBody)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/analyses":
+			var body io.Reader = r.Body
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gz, err := gzip.NewReader(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer gz.Close()
+				body = gz
+			}
+			var req struct {
+				BatchIndex int `json:"batchIndex"`
+			}
+			if err := json.NewDecoder(body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			uuid := fmt.Sprintf("u-%d", req.BatchIndex)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":%q,"status":"QUEUED","statusUrl":"/v1/cli/analyses/%s","replayed":false,"pollAfterMs":1}`, uuid, uuid)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/cli/analyses/"):
+			uuid := strings.TrimPrefix(r.URL.Path, "/v1/cli/analyses/")
+			_, _ = fmt.Fprintf(w, `{"analysisUuid":%q,"status":"COMPLETED","resultAvailable":true,"durationMs":10,"items":[],"dependencies":[],"analysisCoverage":%s}`, uuid, cover)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not found"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestScanOnlineDistinctSCACoverageAcrossThreeBatches(t *testing.T) {
+	root := threeBatchWorkspace(t)
+	srv := threeBatchCoverageServer(t)
+	deps := depsFor(t, srv, onlineAPIKey, false)
+
+	run := execScanOnline(t, deps, "--path", root, "--format", "markdown", "--yes", "--concurrency", "1",
+		"--max-payload-chars", onlineBatchBudget, "--fail-on", "none")
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+
+	// JSON: the identical manifest reported by three batches counts once.
+	var report struct {
+		AnalysisCoverage *struct {
+			Sca struct {
+				Status                 string `json:"status"`
+				Manifests              int    `json:"manifests"`
+				DependenciesExtracted  int    `json:"dependenciesExtracted"`
+				DependenciesQueried    int    `json:"dependenciesQueried"`
+				DependenciesUnresolved int    `json:"dependenciesUnresolved"`
+				ManifestCoverage       []struct {
+					Path      string `json:"path"`
+					Ecosystem string `json:"ecosystem"`
+				} `json:"manifestCoverage"`
+			} `json:"sca"`
+		} `json:"analysisCoverage"`
+	}
+	runJSON := execScanOnline(t, deps, "--path", root, "--format", "json", "--yes", "--concurrency", "1",
+		"--max-payload-chars", onlineBatchBudget, "--fail-on", "none")
+	if runJSON.err != nil {
+		t.Fatalf("json scan failed: %v\nstderr:\n%s", runJSON.err, runJSON.stderr)
+	}
+	if err := json.Unmarshal([]byte(runJSON.stdout), &report); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", err, runJSON.stdout)
+	}
+	if report.AnalysisCoverage == nil {
+		t.Fatalf("analysisCoverage missing from report:\n%s", runJSON.stdout)
+	}
+	sca := report.AnalysisCoverage.Sca
+	if sca.Manifests != 1 || sca.DependenciesExtracted != 13 || sca.DependenciesQueried != 5 || sca.DependenciesUnresolved != 8 {
+		t.Fatalf("sca = %+v, want 1/13/5/8", sca)
+	}
+	if sca.Status != "degraded" {
+		t.Fatalf("sca.status = %q, want degraded (unresolved > 0)", sca.Status)
+	}
+	if len(sca.ManifestCoverage) != 1 || sca.ManifestCoverage[0].Path != "pom.xml" || sca.ManifestCoverage[0].Ecosystem != "maven" {
+		t.Fatalf("manifestCoverage = %+v, want one pom.xml/maven entry", sca.ManifestCoverage)
+	}
+
+	// Markdown: distinct counters, a degraded status label, and no conclusive SCA
+	// "Completed"/"no vulnerabilities" message.
+	if !strings.Contains(run.stdout, "SCA manifests:** 1") {
+		t.Errorf("markdown missing distinct manifest count:\n%s", run.stdout)
+	}
+	if !strings.Contains(run.stdout, "Unresolved dependencies:** 8") {
+		t.Errorf("markdown missing unresolved dependency count:\n%s", run.stdout)
+	}
+	if !strings.Contains(run.stdout, "Partial") {
+		t.Errorf("markdown missing degraded (Partial) status:\n%s", run.stdout)
+	}
+	if strings.Contains(run.stdout, "Completed") {
+		t.Errorf("markdown must not report SCA as Completed with unresolved dependencies:\n%s", run.stdout)
+	}
+	if strings.Contains(run.stdout, "no known vulnerable dependencies") {
+		t.Errorf("markdown must not report a conclusive SCA message:\n%s", run.stdout)
+	}
+}
+
+// ignoredWorkspace returns a workspace with a source file, a sensitive file and
+// a file matched by .gitignore, so the report has ignored and sensitive skips.
+func ignoredWorkspace(t *testing.T) string {
+	t.Helper()
+	return writeOnlineWorkspace(t, map[string]string{
+		"main.go":        "package main\nfunc main(){}\n",
+		"go.mod":         "module example.com/app\n\ngo 1.23\n",
+		".env":           "API_TOKEN=not-a-real-token\n",
+		".gitignore":     "generated/\n",
+		"generated/x.go": "package generated\n",
+	})
+}
+
+func TestScanOnlineIgnoredNotInspectedFlagAndWarning(t *testing.T) {
+	root := ignoredWorkspace(t)
+
+	t.Run("with ignored or sensitive", func(t *testing.T) {
+		srv, _ := newTestServer(t, "")
+		deps := depsFor(t, srv, onlineAPIKey, false)
+
+		run := execScanOnline(t, deps, "--path", root, "--format", "json", "--yes", "--fail-on", "none")
+		if run.err != nil {
+			t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+		}
+		var report struct {
+			Coverage struct {
+				IgnoredNotInspected bool `json:"ignoredNotInspected"`
+			} `json:"coverage"`
+		}
+		if err := json.Unmarshal([]byte(run.stdout), &report); err != nil {
+			t.Fatalf("stdout is not valid JSON: %v\n%s", err, run.stdout)
+		}
+		if !report.Coverage.IgnoredNotInspected {
+			t.Fatalf("coverage.ignoredNotInspected = false, want true:\n%s", run.stdout)
+		}
+		if strings.Contains(run.stdout, "not-a-real-token") {
+			t.Fatalf("report leaked sensitive file content:\n%s", run.stdout)
+		}
+
+		md := execScanOnline(t, deps, "--path", root, "--format", "markdown", "--yes", "--fail-on", "none")
+		if md.err != nil {
+			t.Fatalf("markdown scan failed: %v\nstderr:\n%s", md.err, md.stderr)
+		}
+		if !strings.Contains(md.stdout, "not inspected and may contain secrets") {
+			t.Fatalf("markdown missing the not-inspected warning:\n%s", md.stdout)
+		}
+	})
+
+	t.Run("without ignored or sensitive", func(t *testing.T) {
+		cleanRoot := writeOnlineWorkspace(t, map[string]string{
+			"main.go": "package main\nfunc main(){}\n",
+			"go.mod":  "module example.com/app\n\ngo 1.23\n",
+		})
+		srv, _ := newTestServer(t, "")
+		deps := depsFor(t, srv, onlineAPIKey, false)
+
+		run := execScanOnline(t, deps, "--path", cleanRoot, "--format", "json", "--yes", "--fail-on", "none")
+		if run.err != nil {
+			t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+		}
+		var report struct {
+			Coverage struct {
+				IgnoredNotInspected bool `json:"ignoredNotInspected"`
+			} `json:"coverage"`
+		}
+		if err := json.Unmarshal([]byte(run.stdout), &report); err != nil {
+			t.Fatalf("stdout is not valid JSON: %v\n%s", err, run.stdout)
+		}
+		if report.Coverage.IgnoredNotInspected {
+			t.Fatalf("coverage.ignoredNotInspected = true, want false:\n%s", run.stdout)
+		}
+	})
+}
+
+func TestScanOnlineRequestPayloadExcludesWorktree(t *testing.T) {
+	root := singleBatchWorkspace(t)
+	capture := &captureSubmitBody{}
+	srv, posts := newCaptureSubmitServer(t, "", "", capture)
+	deps := depsFor(t, srv, onlineAPIKey, false)
+	deps.git = fakeGit{worktree: domain.WorktreeStatus{
+		State: domain.WorktreeDirty,
+		Files: []string{"src/changed.go"},
+	}}
+
+	run := execScanOnline(t, deps, "--path", root, "--no-compression", "--yes", "--fail-on", "none")
+	if run.err != nil {
+		t.Fatalf("scan failed: %v\nstderr:\n%s", run.err, run.stderr)
+	}
+	if posts.Load() == 0 {
+		t.Fatal("no analysis batch was submitted")
+	}
+	body, raw := capture.snapshot()
+	if len(body) == 0 {
+		t.Fatal("no request body captured")
+	}
+	for _, forbidden := range []string{"worktree", "worktreeFiles", "Worktree", "changed.go"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("request payload must not contain %q:\n%s", forbidden, raw)
+		}
+	}
+	// The request carries the existing top-level fields only; worktree state is
+	// local report metadata and must never be added to the payload.
+	var req map[string]json.RawMessage
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatalf("request body is not valid JSON: %v\n%s", err, body)
+	}
+	allowed := map[string]bool{
+		"clientVersion": true, "scanMode": true, "branch": true, "commitSha": true,
+		"batchIndex": true, "totalBatches": true, "detectedStacks": true, "lang": true,
+		"files": true, "manifests": true, "llmOverride": true,
+	}
+	for key := range req {
+		if !allowed[key] {
+			t.Fatalf("unexpected request field %q:\n%s", key, body)
+		}
+	}
+}
+
+func TestScanDryRunNeverCallsWorktreeStatus(t *testing.T) {
+	root := writeOnlineWorkspace(t, map[string]string{
+		"main.go":   "package main\nfunc main(){}\n",
+		"go.mod":    "module example.com/app\n\ngo 1.23\n",
+		"README.md": "# Project docs\n",
+		"LICENSE":   "MIT\n",
+	})
+	var calls atomic.Int32
+	home := t.TempDir()
+	deps := scanDeps{
+		getenv: func(key string) string {
+			if key == config.HomeEnvVar {
+				return home
+			}
+			return ""
+		},
+		git: countingGit{calls: &calls},
+	}
+
+	var out, errBuf bytes.Buffer
+	rootCmd := &cobra.Command{
+		Use:           "redalert",
+		Args:          cobra.NoArgs,
+		SilenceErrors: true,
+		SilenceUsage:  true,
+	}
+	rootCmd.AddCommand(newScanCommand(deps))
+	rootCmd.SetOut(&out)
+	rootCmd.SetErr(&errBuf)
+	rootCmd.SetArgs([]string{"scan", "--dry-run", "--path", root})
+
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("dry-run failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("dry-run called WorktreeStatus %d times, want 0", got)
+	}
+	for _, want := range []string{"README.md", "LICENSE"} {
+		if !containsSkippedPath(out.String(), want, domain.SkipReasonNotSource) {
+			t.Errorf("dry-run must list %q as %s in Skipped:\n%s", want, domain.SkipReasonNotSource, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "func main()") {
+		t.Fatalf("dry-run leaked source content:\n%s", out.String())
 	}
 }

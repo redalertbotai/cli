@@ -15,6 +15,7 @@ const terminalGolden = `Red Alert Bot — Security Audit (v1.2.3)
 ======================================================================
 Target:   full
 Branch:   main (commit abc1234)
+Worktree: unknown (the working tree state could not be determined)
 Stacks:   java-spring
 Duration: 1.5s
 

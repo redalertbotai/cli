@@ -64,6 +64,9 @@ type fakeGit struct{}
 func (fakeGit) ChangedFiles(context.Context, string, GitOpts) ([]string, error) { return nil, nil }
 func (fakeGit) CurrentBranch(context.Context, string) string                    { return "" }
 func (fakeGit) HeadSHA(context.Context, string) string                          { return "" }
+func (fakeGit) WorktreeStatus(context.Context, string) WorktreeStatus {
+	return WorktreeStatus{State: WorktreeUnknown, Files: []string{}}
+}
 
 var _ GitClient = fakeGit{}
 

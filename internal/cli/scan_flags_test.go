@@ -258,8 +258,18 @@ func TestScanContextOptionsReachDryRunScanner(t *testing.T) {
 	if defaults.err != nil {
 		t.Fatalf("dry-run failed: %v", defaults.err)
 	}
-	if strings.Contains(defaults.stdout, "README.md") {
-		t.Fatalf("README must not be sent without --include-project-docs:\n%s", defaults.stdout)
+	// Without --include-project-docs, README.md is not sent (no batch/context
+	// entry) but must be present in Skipped as not_source, never dropped silently.
+	if !strings.Contains(defaults.stdout, "Skipped files:") || !containsSkippedPath(defaults.stdout, "README.md", domain.SkipReasonNotSource) {
+		t.Fatalf("README must be listed as %s in Skipped without --include-project-docs:\n%s", domain.SkipReasonNotSource, defaults.stdout)
+	}
+	if strings.Contains(defaults.stdout, "context: true") {
+		t.Fatalf("no context file expected without --include-project-docs:\n%s", defaults.stdout)
+	}
+	for _, line := range strings.Split(defaults.stdout, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "context ") && strings.Contains(line, "README.md") {
+			t.Fatalf("README must not be a context copy without --include-project-docs:\n%s", defaults.stdout)
+		}
 	}
 
 	withDocs := execScan(t, "--dry-run", "--path", root, "--include-project-docs")
@@ -280,4 +290,27 @@ func TestScanContextOptionsReachDryRunScanner(t *testing.T) {
 	if strings.Contains(noContext.stdout, "port: 8080") || strings.Contains(noContext.stdout, "level: info") {
 		t.Fatalf("dry-run leaked config content:\n%s", noContext.stdout)
 	}
+}
+
+// containsSkippedPath reports whether the dry-run output lists path under the
+// given skip reason group, for example "  not_source (2)\n    README.md".
+func containsSkippedPath(out, path, reason string) bool {
+	inReason := false
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, reason+" (") {
+			inReason = true
+			continue
+		}
+		if inReason {
+			if trimmed == path {
+				return true
+			}
+			// A new top-level reason group or a non-indented line ends the group.
+			if !strings.HasPrefix(line, "    ") {
+				inReason = false
+			}
+		}
+	}
+	return false
 }

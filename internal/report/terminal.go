@@ -104,6 +104,7 @@ func writeHeader(b *strings.Builder, r domain.ConsolidatedReport, version string
 	} else if sha := terminalSafe(m.CommitSHA); sha != "" {
 		fmt.Fprintf(b, "%-10s%s\n", text.terminalCommit+":", sha)
 	}
+	writeTerminalWorktree(b, m, text)
 	stacks := make([]string, 0, len(m.Stacks))
 	for _, s := range m.Stacks {
 		stacks = append(stacks, terminalSafe(s))
@@ -115,6 +116,30 @@ func writeHeader(b *strings.Builder, r domain.ConsolidatedReport, version string
 	}
 	fmt.Fprintf(b, "%-10s%s\n", text.terminalDuration+":", m.Duration)
 	b.WriteString("\n")
+}
+
+// writeTerminalWorktree renders the normalized working tree state. A dirty tree
+// lists changed/untracked paths (capped like skipped paths); an unknown state
+// carries a localized note while keeping the "unknown" token. Only paths and
+// state are written, never content.
+func writeTerminalWorktree(b *strings.Builder, m domain.ReportMetadata, text *reportCatalog) {
+	wt := normalizedWorktreeMeta(m)
+	state := terminalSafe(string(wt.State))
+	switch wt.State {
+	case domain.WorktreeDirty:
+		fmt.Fprintf(b, "%-10s%s (%s)\n", text.terminalWorktreeLabel+":", state, fmt.Sprintf(text.worktreeFilesFmt, len(wt.Files)))
+		shown, more := capPaths(wt.Files)
+		for _, p := range shown {
+			fmt.Fprintf(b, "  - %s\n", terminalSafe(p))
+		}
+		if more > 0 {
+			fmt.Fprintf(b, "  %s\n", fmt.Sprintf(text.skippedMoreFmt, more))
+		}
+	case domain.WorktreeUnknown:
+		fmt.Fprintf(b, "%-10s%s (%s)\n", text.terminalWorktreeLabel+":", state, terminalSafe(text.worktreeUnknownNote))
+	default:
+		fmt.Fprintf(b, "%-10s%s\n", text.terminalWorktreeLabel+":", state)
+	}
 }
 
 func writeSummary(b *strings.Builder, s domain.ReportSummary, on bool, text *reportCatalog) {
@@ -244,6 +269,9 @@ func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFai
 	} else {
 		fmt.Fprintf(b, "  %-*s%d\n", text.terminalCoverageWidth, text.terminalSkipped, len(c.Skipped))
 		writeTerminalSkippedGroups(b, c.Skipped, text)
+		if count, _, _ := uninspectedSkipped(c.Skipped); count > 0 {
+			fmt.Fprintf(b, "  %s\n", text.coverageUninspectedWarningFmt)
+		}
 	}
 
 	writeTerminalNotEvaluated(b, c.NotEvaluated, text)
@@ -258,7 +286,7 @@ func writeCoverage(b *strings.Builder, c domain.Coverage, errs []domain.BatchFai
 	}
 
 	if ac != nil {
-		writeTerminalAnalysisCoverage(b, ac, text)
+		writeTerminalAnalysisCoverage(b, ac, c.TotalBatches, text)
 	}
 }
 
@@ -327,16 +355,27 @@ func writeTerminalContextOmitted(b *strings.Builder, omitted []domain.ContextOmi
 // writeTerminalAnalysisCoverage renders the SCA status, manifest/dependency
 // counters and diagnostics. Engine knowledge telemetry is intentionally omitted
 // from the report and kept only in --verbose diagnostics. Only counts and states
-// are written, never content.
-func writeTerminalAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCoverage, text *reportCatalog) {
+// are written, never content. totalBatches comes from the scan coverage and
+// drives the legacy aggregation note.
+func writeTerminalAnalysisCoverage(b *strings.Builder, ac *domain.AnalysisCoverage, totalBatches int, text *reportCatalog) {
 	w := text.terminalCoverageWidth
 	s := ac.Sca
 	fmt.Fprintf(b, "  %s\n", text.coverageScaTitle)
-	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaStatus+":", scaStatusLabel(s.Status, text))
+	fmt.Fprintf(b, "    %-*s%s\n", w, text.coverageScaStatus+":", scaStatusLabel(domain.EffectiveScaStatus(s), text))
 	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageScaManifests+":", s.Manifests)
+	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageScaExtracted+":", s.DependenciesExtracted)
 	fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageScaDependencies+":", s.DependenciesQueried)
+	if s.DependenciesUnresolved > 0 {
+		fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageScaUnresolved+":", s.DependenciesUnresolved)
+	}
+	if gap := s.DependenciesExtracted - s.DependenciesQueried - s.DependenciesUnresolved; gap > 0 {
+		fmt.Fprintf(b, "    %-*s%d\n", w, text.coverageScaNotQueried+":", gap)
+	}
 	if list := sortedUniqueNonEmpty(s.UncoveredEcosystems); len(list) > 0 {
 		fmt.Fprintf(b, "    %s\n", fmt.Sprintf(text.coverageScaUncoveredNoteFmt, joinSanitized(list, terminalSafe)))
+	}
+	if len(s.ManifestCoverage) == 0 && s.Manifests > 0 && totalBatches > 1 {
+		fmt.Fprintf(b, "    %s\n", text.coverageScaLegacyAggregate)
 	}
 
 	d := ac.Diagnostics

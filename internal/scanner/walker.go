@@ -190,9 +190,12 @@ func repoPrefix(ctx context.Context, root string) (string, error) {
 //
 // Filters run in this order for every regular file: sensitive blocklist (by
 // name, before any read), ignore matcher and lockfiles, stat-based size limit,
-// binary sniffing, then manifest or source classification. Unclassified text
-// files are omitted from the result. Ignored directories are recorded once and
-// not descended into.
+// binary sniffing, then manifest or source classification. Curated
+// infrastructure and configuration left out by their options are recorded in
+// NotEvaluated without being read. Every other regular, non-empty text file
+// that is not a manifest or a source file is recorded in Skipped with
+// SkipReasonNotSource; only its path is kept, never its content. Ignored
+// directories are recorded once and not descended into.
 func Walk(ctx context.Context, fsys fs.FS, maxFileBytes int64) (domain.ScanResult, error) {
 	return walkWithRoot(ctx, fsys, "", maxFileBytes, newScanState(ScanOptions{}))
 }
@@ -265,6 +268,10 @@ func walkWithRoot(ctx context.Context, fsys fs.FS, root string, maxFileBytes int
 // files, project docs, manifests and source files. Infrastructure and
 // configuration files are recorded in NotEvaluated without a read when their
 // option is off; project docs are read only when they fit the remaining budget.
+// Any other regular, non-empty text file that is not a manifest or a source
+// file is recorded in Skipped with SkipReasonNotSource; its content is used only
+// for the existing binary sniff and never stored. Git metadata and non-regular
+// entries are dropped silently.
 func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int64, state *scanState, result *domain.ScanResult, stat func() (fs.FileInfo, bool, error)) error {
 	// Git metadata is ignored silently, before any read or classification. This
 	// also covers the diff/staged path (scanChanged), which bypasses Walk.
@@ -288,7 +295,7 @@ func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int6
 	}
 	if info.Size() == 0 {
 		// Empty files have no analyzable content and would be rejected by the API's
-		// non-blank content validation; omit them like other unclassified text files.
+		// non-blank content validation; they are omitted from the inventory.
 		return nil
 	}
 	if info.Size() > maxFileBytes {
@@ -326,6 +333,9 @@ func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int6
 		if language == "" {
 			sourceLang, ok := SourceLanguage(p)
 			if !ok {
+				// The curated config has no supported source extension and no
+				// data language: it cannot be analyzed. Recorded without a read.
+				result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonNotSource})
 				return nil
 			}
 			language = sourceLang
@@ -347,8 +357,9 @@ func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int6
 
 	if IsProjectDoc(p) {
 		if !state.includeProjectDocs {
-			// Docs are not analyzed by default: ignored without a read, like any
-			// non-source text file.
+			// Docs are not analyzed by default. Recorded without a read so they
+			// never disappear silently from coverage.
+			result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonNotSource})
 			return nil
 		}
 		if info.Size() > state.docsBudgetBytes-state.docsBytesUsed {
@@ -372,7 +383,8 @@ func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int6
 	}
 
 	// Manifests, source files and any other text file are read and sniffed for
-	// binary content, as before; unclassified text files are then dropped.
+	// binary content, as before. Text files that are neither a manifest nor a
+	// source file are recorded as not_source, keeping only their path.
 	content, err := readCheckedFile(fsys, p)
 	if err != nil {
 		return err
@@ -389,7 +401,9 @@ func inspectFile(fsys fs.FS, p string, matcher *IgnoreMatcher, maxFileBytes int6
 		result.Files = append(result.Files, domain.SourceFile{
 			Path: p, Language: language, SizeBytes: info.Size(), Content: content,
 		})
+		return nil
 	}
+	result.Skipped = append(result.Skipped, domain.SkippedFile{Path: p, Reason: domain.SkipReasonNotSource})
 	return nil
 }
 
