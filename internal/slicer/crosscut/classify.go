@@ -59,16 +59,16 @@ var javaServletPackages = []string{"jakarta.servlet", "javax.servlet"}
 // contextTokens are name tokens that mark a file as a control when combined with a framework
 // or language signal. A bare "handler", "controller", "route" or "service" is never enough.
 var contextTokens = []string{
-	"middleware", "filter", "interceptor", "guard", "advice", "errorhandler",
-	"exceptionhandler", "exception_handler", "dependency", "permission", "authentication",
-	"auth", "policy", "sanitizer", "validator",
+	"middleware", "middlewares", "filter", "interceptor", "interceptors", "guard", "guards",
+	"advice", "errorhandler", "exceptionhandler", "exception_handler", "dependency", "permission",
+	"authentication", "auth", "policy", "sanitizer", "validator",
 }
 
 // strongPathTokens classify a file on their own from its path or name.
 var strongPathTokens = []string{
-	"filter", "middleware", "interceptor", "guard", "advice", "errorhandler",
-	"exceptionhandler", "sanitizer", "security", "trace", "cleanup",
-	"requestid", "correlation",
+	"filter", "middleware", "middlewares", "interceptor", "interceptors", "guard", "guards",
+	"advice", "errorhandler", "exceptionhandler", "sanitizer", "security", "trace", "cleanup",
+	"requestid", "correlation", "env",
 }
 
 // entrypointExcludedTokens classify a non-entrypoint file only. An entrypoint named like
@@ -94,7 +94,7 @@ var contextDirectoryTokens = map[string]bool{
 	"middleware": true, "middlewares": true,
 	"interceptor": true, "interceptors": true,
 	"guard": true, "guards": true,
-	"security": true,
+	"security": true, "env": true,
 }
 
 // Classify decides whether the file identified by rel (a relative path), its language and
