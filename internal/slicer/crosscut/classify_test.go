@@ -351,3 +351,36 @@ func TestClassifyDeterministic(t *testing.T) {
 		t.Fatalf("reordered imports = %q, want %q", got, first)
 	}
 }
+
+func TestClassifyTransversalConfigAndGuards(t *testing.T) {
+	meta := domain.FileMetadata{Role: domain.RoleShared}
+	positives := []struct {
+		rel      string
+		language string
+	}{
+		{"src/lib/server/shared/env/index.ts", "typescript"},
+		{"src/lib/server/account/guards.ts", "typescript"},
+		{"src/lib/server/admin/guards.ts", "typescript"},
+	}
+	for _, tc := range positives {
+		if got := Classify(tc.rel, tc.language, meta); got != domain.ContextKindGlobalControl {
+			t.Errorf("Classify(%q) = %q, want global_control", tc.rel, got)
+		}
+	}
+
+	negatives := []struct {
+		rel      string
+		language string
+	}{
+		{"src/lib/server/shared/env/index.test.ts", "typescript"},
+		{"src/lib/hooks/useAuth.ts", "typescript"},
+		{"src/components/hooks/useThing.ts", "typescript"},
+		{"src/hooks.client.ts", "typescript"},
+		{"src/hooks.server.ts", "typescript"},
+	}
+	for _, tc := range negatives {
+		if got := Classify(tc.rel, tc.language, meta); got != domain.ContextKindNone {
+			t.Errorf("Classify(%q) = %q, want none", tc.rel, got)
+		}
+	}
+}
